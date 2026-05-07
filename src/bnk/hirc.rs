@@ -42,13 +42,31 @@ pub struct HircEntry {
     pub payload: HircEntryPayload,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HircParseContext {
+    pub bank_version: u32,
+}
+
 impl HircEntry {
+    #[cfg(test)]
     pub(super) fn from_reader<R>(reader: &mut R, entry_type: HircEntryType) -> Result<Self>
+    where
+        R: io::Read + io::Seek,
+    {
+        Self::from_reader_with_context(reader, entry_type, HircParseContext::default())
+    }
+
+    pub(crate) fn from_reader_with_context<R>(
+        reader: &mut R,
+        entry_type: HircEntryType,
+        context: HircParseContext,
+    ) -> Result<Self>
     where
         R: io::Read + io::Seek,
     {
         let length = reader.read_u32::<LE>()?;
         let id = reader.read_u32::<LE>()?;
+        let _bank_version = context.bank_version;
         let payload = match entry_type {
             HircEntryType::Settings => {
                 HircEntryPayload::Settings(HircUnmanagedEntry::from_reader(reader, length)?)
