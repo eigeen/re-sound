@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 byteorder = "1.5"
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 binrw = "0.15"
 serde = { version = "1", features = ["derive"], optional = true }
