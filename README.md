@@ -24,7 +24,9 @@ fn replace() -> std::io::Result<()> {
 }
 ```
 
-检查返回的 `problems`、`missing_stream` 和 `missing_references`。单个损坏对象不会阻止保存成功的媒体替换。预取数据保留原长度，必要时延长到包含首个音频包，最多取新文件长度。bank 媒体长度改变时同步 Sound 和 MusicTrack 的内存大小。等长替换跳过引用解析，此时仅按有无 HIRC 判断是否缺少引用文件。v173 起 DIDX 新字段语义未确认，拒绝修改该索引中的媒体。
+检查返回的 `problems`、`missing_stream` 和 `missing_references`。单个损坏对象不会阻止保存成功的媒体替换。预取数据保留原长度，必要时延长到包含首个音频包，最多取新文件长度。工作区读取 Sound 和 MusicTrack 的引用类型，即使旧的预取内容恰好是完整短音频，换成长音频也会保留预取方式并按实际存入的长度同步引用。修改内嵌或预取音源 ID 时必须给出 `memory_size`。v173 起 DIDX 新字段语义未确认，拒绝修改该索引中的媒体。
+
+`Bank::media` 跳过越界及重复 ID，扫描后用 `media_problems()` 查看详情。另存其他媒体时保留异常条目与原 DATA，如果扩展 DATA 会让越界条目变成有效引用则拒绝保存。包中嵌套的 bank 仅由 `Package::entries(Table::Bank)`、`read` 和 `replace` 按整条处理。工作区清单、事件和替换结果在 `problems` 中报告未检查的数量，不递归更新。
 
 文件来源按需读取，请在保存结束前保留原文件及替换文件。未修改部分从输入流直接复制。写文件使用 `container::save_new` 或 `Workspace::save`，已有同名文件（包括输入本身）会报错。命令行同样使用临时文件完成写入后再发布。批量输出失败时尝试撤销本次已发布的文件。直接向 `Write` 保存时由调用方管理目标流。
 
@@ -67,4 +69,4 @@ cargo run --locked --example oracle_cases -- 40 > cases.txt
 python -B tools/oracle.py /path/to/wwiser cases.txt
 ```
 
-对照覆盖 24 个版本、23 种对象、两种字节序。解析失败的随机输入仅比较可共同读取的前缀。文件可以重新解析不代表游戏内播放已验证。
+对照为 24 个版本、23 种对象、两种字节序的每种组合提供至少一个完整用例，主要使用零值，不代表所有条件分支都已验证。解析失败的随机输入仅比较可共同读取的前缀。文件可以重新解析不代表游戏内播放已验证。

@@ -294,6 +294,9 @@ impl Object {
             if s.id != from || stream.is_some_and(|kind| s.stream != kind) {
                 continue;
             }
+            if from != to && s.stream != 2 && size.is_none() {
+                return Err(invalid("embedded and prefetch sources require memory_size"));
+            }
             if s.stream == 2 && size.is_some() {
                 return Err(invalid("cannot assign memory size to a streamed source"));
             }

@@ -130,3 +130,36 @@ fn failed_saves_never_publish_or_replace() {
     assert!(save_new(&path, |_| Ok(())).is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"original")
 }
+
+#[test]
+fn bad_didx_rows_do_not_hide_good_audio_or_get_repaired_by_accident() {
+    let mut raw = bank(Endian::Little, 145, None, &[]);
+    let rows = [7u32, 0, 3, 8, 0, 2, 8, 1, 2, 9, 999, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    chunk(&mut raw, Endian::Little, b"DIDX", &rows);
+    chunk(&mut raw, Endian::Little, b"DATA", b"abc");
+    raw.extend([0; 5]);
+    let mut b = Bank::open(Cursor::new(raw)).unwrap();
+    assert_eq!(b.media().unwrap().len(), 1);
+    assert_eq!(b.media_problems().count(), 2);
+    assert!(b.read_media(8).is_err());
+    assert!(b.read_media(9).is_err());
+    b.replace_media(7, vec![1; 21].into()).unwrap();
+    let mut out = vec![];
+    b.save(&mut out).unwrap();
+    assert!(out.ends_with(&[0; 5]));
+    let mut next = Bank::open(Cursor::new(out)).unwrap();
+    assert_eq!(&next.section(b"DIDX").unwrap()[12..], &rows[12..]);
+    assert!(next.section(b"DATA").unwrap().starts_with(b"abc"));
+    let mut payload = vec![];
+    next.read_media(7)
+        .unwrap()
+        .read_to_end(&mut payload)
+        .unwrap();
+    assert_eq!(payload, [1; 21]);
+    assert_eq!(next.media_problems().count(), 2);
+    next.replace_media(7, vec![1; 1024].into()).unwrap();
+    assert!(next.save(&mut vec![]).is_err());
+}

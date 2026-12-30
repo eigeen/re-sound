@@ -67,6 +67,20 @@ fn check(path: &Path) -> io::Result<usize> {
                 if obj.kind == 12 {
                     let analysis = obj.analysis(&ctx).unwrap();
                     assert_eq!(analysis.arguments.len(), analysis.tree_depth as usize);
+                    let rewritten = obj.apply(
+                        &ctx,
+                        data.len(),
+                        &[Edit::SetDecision {
+                            paths: analysis.paths,
+                        }],
+                    )?;
+                    assert!(
+                        rewritten == data,
+                        "decision mismatch {} {}",
+                        path.display(),
+                        o.id
+                    );
+                    println!("decision v{} {}", h.version, o.id);
                 }
                 assert!(obj.encode(&ctx, data.len()).unwrap() == data);
                 if obj.kind == 2 && obj.property(&ctx, "Loop").is_none() {

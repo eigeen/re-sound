@@ -1,7 +1,7 @@
 //! Explicit file sets. No game paths or implicit scans of neighboring folders.
 mod events;
 use crate::{
-    container::{Bank, Header, Key, Media, Package, save_new},
+    container::{Bank, Header, Key, Media, Package, Table, save_new},
     edit::{Edit, invalid},
     schema::Object,
     tree::Ctx,
@@ -91,7 +91,16 @@ impl Workspace {
         for p in paths {
             let path = p.as_ref().to_path_buf();
             match Asset::open(&path) {
-                Ok(asset) => {
+                Ok(mut asset) => {
+                    if let Asset::Package(p) = &mut asset {
+                        match p.entries(Table::Bank) {
+                            Ok(rows) if !rows.is_empty() => ws.problems.push(format!(
+                                "{}: {} nested banks not inspected or updated; use Package::read for individual banks",
+                                path.display(), rows.len())),
+                            Err(e) => ws.problems.push(format!("{}: cannot list nested banks: {e}", path.display())),
+                            _ => {}
+                        }
+                    }
                     if let Asset::Bank(b) = &asset
                         && let Some(problem) = b.problem()
                     {
@@ -131,8 +140,8 @@ impl Workspace {
         })?;
         b.set_object_bytes(target.index, data)
     }
-    /// Stage all matching payloads before touching any references. A broken reference
-    /// is reported independently and never invalidates a successful payload change.
+    /// Inspect references to distinguish complete prefetch data from embedded media,
+    /// then stage all payloads before updating sizes. Broken references are reported independently.
     pub fn replace_media(&mut self, id: u32, language: u32, path: &Path) -> Result<Report> {
         let full = Media::File(path.into());
         let length = full.size()?;
@@ -140,8 +149,52 @@ impl Workspace {
             problems: self.problems.clone(),
             ..Default::default()
         };
+        // A short replacement can fill a prefetch slot with a complete RIFF.
+        // Collect only matching references, never retain entire decoded trees.
+        let mut refs = vec![];
+        for (file, input) in self.inputs.iter_mut().enumerate() {
+            let Asset::Bank(b) = &mut input.asset else {
+                continue;
+            };
+            let objects = match b.objects() {
+                Ok(rows) => rows.to_vec(),
+                Err(e) => {
+                    report
+                        .problems
+                        .push(format!("{}: {e}", input.path.display()));
+                    continue;
+                }
+            };
+            for o in objects.into_iter().filter(|o| matches!(o.kind, 2 | 11)) {
+                match decode(b, o.index) {
+                    Ok((_, obj, _)) => {
+                        if let Some(gap) = &obj.gap {
+                            report
+                                .problems
+                                .push(format!("{}: {gap}", input.path.display()));
+                        }
+                        let sources: Vec<_> =
+                            obj.sources().into_iter().filter(|s| s.id == id).collect();
+                        if !sources.is_empty() {
+                            refs.push((file, o, sources));
+                        }
+                    }
+                    Err(e) => {
+                        report
+                            .problems
+                            .push(format!("{} HIRC {}: {e}", input.path.display(), o.id))
+                    }
+                }
+            }
+        }
+        let has_mode = |mode| {
+            refs.iter()
+                .any(|(_, _, sources)| sources.iter().any(|s| s.stream == mode))
+        };
+        let prefetch_ref = has_mode(1);
+        let embedded_ref = has_mode(0);
         let mut plan = vec![];
-        let mut sizes = std::collections::BTreeMap::<bool, (u32, bool)>::new();
+        let mut sizes = std::collections::BTreeMap::<bool, u32>::new();
         let mut stream = false;
         let mut prefix = false;
         let mut has_package = false;
@@ -156,11 +209,14 @@ impl Workspace {
                             continue;
                         }
                     };
+                    report
+                        .problems
+                        .extend(b.media_problems().map(|e| format!("{location}: {e}")));
                     let Some(entry) = media.iter().find(|m| m.id == id) else {
                         continue;
                     };
                     b.check_media_edit()?;
-                    let prefetch = b.is_prefetch(id)?;
+                    let prefetch = b.is_prefetch(id)? || (prefetch_ref && !embedded_ref);
                     let replacement = if prefetch {
                         prefix = true;
                         let info = wem::inspect(BufReader::new(File::open(path)?))?;
@@ -172,11 +228,10 @@ impl Workspace {
                         full.clone()
                     };
                     let new_len = replacement.size()?;
-                    let state = sizes.entry(prefetch).or_insert((new_len, false));
-                    if state.0 != new_len {
+                    let state = sizes.entry(prefetch).or_insert(new_len);
+                    if *state != new_len {
                         return Err(invalid("ambiguous reference size across banks"));
                     }
-                    state.1 |= entry.len != new_len;
                     plan.push((i, replacement));
                 }
                 Asset::Package(p) => {
@@ -191,6 +246,16 @@ impl Workspace {
                         .iter()
                         .filter(|m| m.key == Key::media(id, language))
                         .count();
+                    if n == 0 {
+                        let languages: Vec<_> = media
+                            .iter()
+                            .filter(|m| m.key.id == u64::from(id))
+                            .map(|m| m.key.language)
+                            .collect();
+                        if !languages.is_empty() {
+                            report.problems.push(format!("{location}: media {id} has languages {languages:?}, requested {language}"));
+                        }
+                    }
                     if n > 1 {
                         return Err(invalid("ambiguous package media"));
                     }
@@ -221,85 +286,57 @@ impl Workspace {
             report.changed.push(input.path.clone());
         }
         report.missing_stream = (prefix || has_package) && !stream;
-        // A same-size bank replacement cannot require a memory-size patch.
-        if !sizes.is_empty() && sizes.values().all(|&(_, changed)| !changed) {
-            report.missing_references = !self
-                .inputs
-                .iter()
-                .any(|input| matches!(&input.asset, Asset::Bank(b) if b.has(b"HIRC")));
-            return Ok(report);
-        }
-        let mut found = false;
-        for (i, input) in self.inputs.iter_mut().enumerate() {
+        report.missing_references = refs.is_empty();
+        for (i, o, sources) in refs {
+            let input = &mut self.inputs[i];
             let Asset::Bank(b) = &mut input.asset else {
-                continue;
+                unreachable!()
             };
-            if !b.has(b"HIRC") {
-                continue;
-            }
-            let refs = match b.objects() {
-                Ok(o) => o.to_vec(),
-                Err(e) => {
-                    report
-                        .problems
-                        .push(format!("{}: {e}", input.path.display()));
-                    continue;
+            let update = || -> Result<()> {
+                let mut targets = [None; 2];
+                for source in sources {
+                    if source.stream == 2 {
+                        report.missing_stream |= !stream;
+                        continue;
+                    }
+                    let prefetch = source.stream == 1;
+                    report.missing_stream |= prefetch && !stream;
+                    let Some(&new_len) = sizes.get(&prefetch) else {
+                        report.problems.push(format!(
+                            "{} HIRC {} missing {} media {id}",
+                            input.path.display(),
+                            o.id,
+                            if prefetch { "prefetch" } else { "embedded" }
+                        ));
+                        continue;
+                    };
+                    if source.memory_size != new_len {
+                        targets[usize::from(prefetch)] = Some(new_len)
+                    }
                 }
-            };
-            for o in refs.into_iter().filter(|o| matches!(o.kind, 2 | 11)) {
-                let mut update = || -> Result<()> {
+                if targets.iter().any(Option::is_some) {
                     let (ctx, mut obj, len) = decode(b, o.index)?;
-                    if let Some(gap) = &obj.gap {
-                        report
-                            .problems
-                            .push(format!("{}: {gap}", input.path.display()));
+                    let data = obj.sync_sizes(&ctx, len, id, targets)?;
+                    b.set_object_bytes(o.index, data)?;
+                    report.references.push(ObjectRef {
+                        file: i,
+                        index: o.index,
+                    });
+                    if !report.changed.contains(&input.path) {
+                        report.changed.push(input.path.clone())
                     }
-                    let mut targets = [None; 2];
-                    for source in obj.sources().into_iter().filter(|s| s.id == id) {
-                        found = true;
-                        if source.stream == 2 {
-                            report.missing_stream |= !stream;
-                            continue;
-                        }
-                        let prefetch = source.stream == 1;
-                        report.missing_stream |= prefetch && !stream;
-                        let Some(&(new_len, changed)) = sizes.get(&prefetch) else {
-                            report.problems.push(format!(
-                                "{} HIRC {} missing {} media {id}",
-                                input.path.display(),
-                                o.id,
-                                if prefetch { "prefetch" } else { "embedded" }
-                            ));
-                            continue;
-                        };
-                        if changed && source.memory_size != new_len {
-                            targets[usize::from(prefetch)] = Some(new_len)
-                        }
-                    }
-                    if targets.iter().any(Option::is_some) {
-                        let data = obj.sync_sizes(&ctx, len, id, targets)?;
-                        b.set_object_bytes(o.index, data)?;
-                        report.references.push(ObjectRef {
-                            file: i,
-                            index: o.index,
-                        });
-                        if !report.changed.contains(&input.path) {
-                            report.changed.push(input.path.clone())
-                        }
-                    }
-                    Ok(())
-                };
-                if let Err(e) = update() {
-                    report.problems.push(format!(
-                        "{} HIRC {} at {:#x}: {e}",
-                        input.path.display(),
-                        o.id,
-                        o.offset
-                    ))
                 }
+                Ok(())
+            };
+            if let Err(e) = update() {
+                report.problems.push(format!(
+                    "{} HIRC {} at {:#x}: {e}",
+                    input.path.display(),
+                    o.id,
+                    o.offset
+                ))
             }
         }
-        report.missing_references = !found;
         Ok(report)
     }
 

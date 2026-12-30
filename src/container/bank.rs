@@ -47,8 +47,11 @@ pub struct Bank<R> {
     pub endian: Endian,
     chunks: Vec<Chunk>,
     problem: Option<String>,
+    padding: usize,
     media: Option<Vec<Entry>>,
     media_dirty: bool,
+    media_errors: std::collections::BTreeMap<u32, String>,
+    preserve_data: bool,
     inferred: Option<u32>,
     objects: Option<Vec<ObjectInfo>>,
     changes: std::collections::BTreeMap<usize, Vec<u8>>,
@@ -65,17 +68,23 @@ impl<R: Read + Seek> Bank<R> {
         let mut chunks = vec![];
         let mut pos = 0;
         let mut problem = None;
+        let mut padding = 0;
         while pos < size {
             at(&mut reader, pos)?;
             if size - pos < 8 {
-                problem = Some(format!("truncated section header at {pos:#x}"));
+                let mut tail = [0; 7];
+                padding = (size - pos) as usize;
+                reader.read_exact(&mut tail[..padding])?;
+                if tail != [0; 7] {
+                    problem = Some(format!("cannot save: truncated section header at {pos:#x}"));
+                }
                 break;
             }
             let tag = array(&mut reader)?;
             let len = endian.read(&mut reader)?;
             if size - pos - 8 < u64::from(len) {
                 problem = Some(format!(
-                    "truncated {} at {pos:#x}",
+                    "cannot save: truncated {} at {pos:#x}",
                     String::from_utf8_lossy(&tag)
                 ));
                 break;
@@ -93,8 +102,11 @@ impl<R: Read + Seek> Bank<R> {
             endian,
             chunks,
             problem,
+            padding,
             media: None,
             media_dirty: false,
+            media_errors: Default::default(),
+            preserve_data: false,
             inferred: None,
             objects: None,
             changes: Default::default(),
@@ -185,6 +197,7 @@ impl<R: Read + Seek> Bank<R> {
         if self.media.is_none() {
             let version = self.basic()?.version;
             let mut entries = vec![];
+            let mut seen = std::collections::HashSet::new();
             if self.has(b"DIDX") || self.has(b"DATA") {
                 let idx = self.chunk(b"DIDX")?;
                 let data = self.chunk(b"DATA")?;
@@ -203,7 +216,15 @@ impl<R: Read + Seek> Bank<R> {
                         None
                     };
                     if off > data.len || len > data.len - off {
-                        return Err(invalid(format!("DIDX {id} outside DATA at {off:#x}")));
+                        self.media_errors
+                            .insert(id, format!("DIDX {id} outside DATA at {off:#x}"));
+                        self.preserve_data = true;
+                    }
+                    if !seen.insert(id) {
+                        self.preserve_data = true;
+                        self.media_errors
+                            .entry(id)
+                            .or_insert_with(|| format!("ambiguous media {id} in DIDX"));
                     }
                     entries.push(Entry {
                         id,
@@ -214,17 +235,25 @@ impl<R: Read + Seek> Bank<R> {
             }
             if !entries.is_empty() {
                 let start = self.chunk(b"DATA")?.offset;
-                let common = entries.iter().fold(start, |v, e| v | e.data.offset);
+                let common = entries
+                    .iter()
+                    .filter(|e| !self.media_errors.contains_key(&e.id))
+                    .fold(start, |v, e| v | e.data.offset);
                 self.inferred = Some(1 << common.trailing_zeros().min(12));
             }
             self.media = Some(entries)
         }
         Ok(self.media.as_mut().unwrap())
     }
+    /// Invalid or ambiguous entries are excluded. Inspect media_problems for details.
     pub fn media(&mut self) -> Result<Vec<BankMedia>> {
+        self.entries()?;
         Ok(self
-            .entries()?
+            .media
+            .as_ref()
+            .unwrap()
             .iter()
+            .filter(|e| !self.media_errors.contains_key(&e.id))
             .map(|e| BankMedia {
                 id: e.id,
                 len: e.data.len,
@@ -233,19 +262,19 @@ impl<R: Read + Seek> Bank<R> {
             })
             .collect())
     }
+    /// Per-ID problems found during the most recent index scan.
+    pub fn media_problems(&self) -> impl Iterator<Item = &str> {
+        self.media_errors.values().map(String::as_str)
+    }
     fn find(&mut self, id: u32) -> Result<usize> {
-        let mut iter = self
-            .entries()?
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.id == id);
-        let (i, _) = iter
-            .next()
-            .ok_or_else(|| invalid(format!("missing media {id}")))?;
-        if iter.next().is_some() {
-            return Err(invalid(format!("ambiguous media {id}")));
+        self.entries()?;
+        if let Some(err) = self.media_errors.get(&id) {
+            return Err(invalid(err.clone()));
         }
-        Ok(i)
+        self.entries()?
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| invalid(format!("missing media {id}")))
     }
     pub fn read_media(&mut self, id: u32) -> Result<Box<dyn Read + '_>> {
         let i = self.find(id)?;
@@ -329,7 +358,6 @@ impl<R: Read + Seek> Bank<R> {
                     if end - pos < 9 {
                         return Err(invalid(format!("short HIRC[{index}] at {pos:#x}")));
                     }
-                    at(&mut self.reader, pos)?;
                     let kind = array::<1>(&mut self.reader)?[0];
                     let len = self.endian.read(&mut self.reader)?;
                     let id = self.endian.read(&mut self.reader)?;
@@ -346,6 +374,7 @@ impl<R: Read + Seek> Bank<R> {
                         offset: pos + 5,
                     });
                     pos += 5 + len as u64;
+                    self.reader.seek_relative(i64::from(len - 4))?;
                 }
             }
             self.objects = Some(objects);
@@ -402,11 +431,33 @@ impl<R: Read + Seek> Bank<R> {
                     }),
                 );
             }
-            let mut pos = 0u64;
+            // An invalid range may still point at meaningful bytes. Keep the original
+            // DATA intact, and append only new payloads without legitimizing a bad range.
+            let original = if self.preserve_data {
+                Some(self.chunk(b"DATA")?)
+            } else {
+                None
+            };
+            let mut pos = original.map_or(0, |c| u64::from(c.len));
+            let mut first_invalid_end = u64::MAX;
             for e in self.entries()? {
+                if let Some(c) = original
+                    && e.data.media.is_none()
+                {
+                    let off = e.data.offset - c.offset;
+                    let end = off + u64::from(e.data.len);
+                    if end > u64::from(c.len) {
+                        first_invalid_end = first_invalid_end.min(end);
+                    }
+                    offsets.push(narrow(off)?);
+                    continue;
+                }
                 pos = pos.next_multiple_of(alignment);
                 offsets.push(narrow(pos)?);
                 pos += e.data.len as u64;
+            }
+            if pos >= first_invalid_end {
+                return Err(invalid("replacement would overlap an invalid DIDX range"));
             }
             for c in &mut chunks {
                 match &c.tag {
@@ -476,7 +527,16 @@ impl<R: Read + Seek> Bank<R> {
                 }
                 b"DATA" if self.media_dirty => {
                     let mut pos = 0;
+                    if self.preserve_data {
+                        let original = self.chunk(b"DATA")?;
+                        at(&mut self.reader, original.offset)?;
+                        copy(&mut self.reader, w, original.len.into())?;
+                        pos = original.len;
+                    }
                     for (entry, off) in self.media.as_ref().unwrap().iter().zip(&offsets) {
+                        if self.preserve_data && entry.data.media.is_none() {
+                            continue;
+                        }
                         copy(&mut io::repeat(0), w, (off - pos) as u64)?;
                         entry.data.write(&mut self.reader, w)?;
                         pos = off + entry.data.len;
@@ -502,6 +562,6 @@ impl<R: Read + Seek> Bank<R> {
                 }
             }
         }
-        Ok(())
+        w.write_all(&[0; 7][..self.padding])
     }
 }

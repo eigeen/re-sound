@@ -1,7 +1,7 @@
 #![cfg(feature = "cli")]
 mod common;
 use common::*;
-use re_sound::container::{Endian::Little as LE, Package};
+use re_sound::container::{Endian::Little as LE, Key, Package, Table};
 use serde_json::Value;
 use std::{
     fs,
@@ -93,12 +93,46 @@ fn package_export_replace_and_new_index() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     let mut p = Package::open(Cursor::new(package(LE))).unwrap();
+    p.add(
+        Key {
+            table: Table::Bank,
+            id: 9,
+            language: 2,
+        },
+        16,
+        bank(LE, 145, Some(b"abc"), &[(2, &sound(42, 1, 3))]).into(),
+    )
+    .unwrap();
     p.add_media(7, 2, vec![8; 32].into()).unwrap();
     let mut data = vec![];
     p.pack(&mut data).unwrap();
     fs::write(d.join("a"), &data).unwrap();
     fs::write(d.join("w"), [4; 12]).unwrap();
-    json(d, &["replace", "a", "--media", "7:2=w", "--out", "out"]);
+    for command in ["info", "events", "media"] {
+        assert!(
+            json(d, &[command, "a"])["problems"][0]
+                .as_str()
+                .unwrap()
+                .contains("1 nested bank")
+        );
+    }
+    let wrong = run(
+        d,
+        &["replace", "a", "--media", "7=w", "--out", "wrong", "--json"],
+    );
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8(wrong.stdout)
+            .unwrap()
+            .contains("languages [2]")
+    );
+    let report = json(d, &["replace", "a", "--media", "7:2=w", "--out", "out"]);
+    assert!(
+        report["reports"][0]["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("1 nested bank")
+    );
     json(d, &["extract", "out/a", "--out", "audio", "--id", "7"]);
     assert_eq!(fs::read(d.join("audio/7_2.wem")).unwrap(), [4; 12]);
     json(d, &["index", "out/a", "--out", "header"]);

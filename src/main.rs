@@ -286,6 +286,9 @@ fn info(files: &[PathBuf]) -> Result<Value> {
                     Ok(m) => row["media"] = json!(m.len()),
                     Err(e) => record(e),
                 }
+                for issue in b.media_problems() {
+                    record(io::Error::new(io::ErrorKind::InvalidData, issue.to_owned()));
+                }
                 match b.objects() {
                     Ok(o) => row["objects"] = json!(o.len()),
                     Err(e) => record(e),
@@ -341,6 +344,10 @@ fn media(files: &[PathBuf], id: Option<u32>, out: Option<&Path>) -> Result<Value
                         continue;
                     }
                 };
+                ws.problems.extend(
+                    b.media_problems()
+                        .map(|e| format!("{}: {e}", path.display())),
+                );
                 for m in entries.into_iter().filter(|m| id.is_none_or(|k| k == m.id)) {
                     let prefix = b.is_prefetch(m.id)?;
                     if let Some(d) = &dir {

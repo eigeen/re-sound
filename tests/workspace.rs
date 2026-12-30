@@ -221,3 +221,96 @@ fn mixed_track_preserves_other_storage_modes_for_the_same_id() {
         [30, 3, 3]
     );
 }
+
+#[test]
+fn decision_branch_metadata_follows_prefix_when_siblings_move() {
+    // Two groups, a weighted root, one intermediate node and a leaf.
+    let mut raw = vec![
+        9, 0, 0, 0, 100, 2, 0, 0, 0, 17, 0, 0, 0, 18, 0, 0, 0, 0, 0, 36, 0, 0, 0, 1,
+    ];
+    raw.extend([0, 0, 0, 0, 1, 0, 1, 0, 50, 0, 100, 0]);
+    raw.extend([7, 0, 0, 0, 2, 0, 1, 0, 42, 0, 73, 0]);
+    raw.extend([8, 0, 0, 0, 87, 0, 0, 0, 4, 0, 100, 0, 0, 0]);
+    let c = ctx(145);
+    let mut obj = Object::decode(&c, 15, &raw);
+    assert_eq!(obj.gap, None);
+    let mut paths = obj.analysis(&c).unwrap().paths;
+    assert_eq!(
+        obj.apply(
+            &c,
+            raw.len(),
+            &[Edit::SetDecision {
+                paths: paths.clone()
+            }]
+        )
+        .unwrap(),
+        raw
+    );
+    paths.push(DecisionPath {
+        values: vec![3, 9],
+        audio_node_id: 88,
+        weight: 6,
+        probability: 100,
+    });
+    let edited = obj
+        .apply(&c, raw.len(), &[Edit::SetDecision { paths }])
+        .unwrap();
+    assert_eq!(&edited[32..36], &[50, 0, 100, 0]);
+    assert_eq!(&edited[44..48], &[50, 0, 100, 0]);
+    assert_eq!(&edited[48..60], &[7, 0, 0, 0, 4, 0, 1, 0, 42, 0, 73, 0]);
+}
+
+#[test]
+fn complete_short_prefetch_is_still_prefetch_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let short = vorbis();
+    let mut long = short.clone();
+    long.resize(4094, 0);
+    long[4..8].copy_from_slice(&4086u32.to_le_bytes());
+    long[90..94].copy_from_slice(&4000u32.to_le_bytes());
+    long[94..96].copy_from_slice(&200u16.to_le_bytes());
+    fs::write(d.join("media"), bank(LE, 145, Some(&long[..800]), &[])).unwrap();
+    fs::write(
+        d.join("refs"),
+        bank(LE, 145, None, &[(2, &sound(8, 1, 800))]),
+    )
+    .unwrap();
+    let mut src = d.to_path_buf();
+    for (name, bytes, len) in [("first", &short, 174), ("second", &long, 296)] {
+        let mut ws = Workspace::open(&[src.join("media"), src.join("refs")]).unwrap();
+        let f = d.join("new.wem");
+        fs::write(&f, bytes).unwrap();
+        let report = ws.replace_media(7, 0, &f).unwrap();
+        assert!(report.problems.is_empty(), "{report:?}");
+        src = d.join(name);
+        ws.save(&src).unwrap();
+        let mut b = Bank::open(fs::File::open(src.join("media")).unwrap()).unwrap();
+        let mut saved = vec![];
+        b.read_media(7).unwrap().read_to_end(&mut saved).unwrap();
+        assert_eq!(saved, bytes[..len]);
+        let mut refs = Bank::open(fs::File::open(src.join("refs")).unwrap()).unwrap();
+        assert_eq!(
+            decode(&mut refs, 0).unwrap().1.sources()[0].memory_size,
+            len as u32
+        );
+    }
+}
+
+#[test]
+fn changing_embedded_or_prefetch_id_requires_the_new_size() {
+    for stream in 0..=2 {
+        let data = sound(8, stream, 3);
+        let mut obj = Object::decode(&ctx(145), 2, &data);
+        let result = obj.apply(
+            &ctx(145),
+            data.len(),
+            &[Edit::SetSource {
+                from: 7,
+                to: 42,
+                memory_size: None,
+            }],
+        );
+        assert_eq!(result.is_ok(), stream == 2);
+    }
+}

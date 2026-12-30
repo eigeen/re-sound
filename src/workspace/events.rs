@@ -69,6 +69,10 @@ impl Workspace {
                 }
                 Err(e) => self.problems.push(format!("{}: {e}", path.display())),
             }
+            self.problems.extend(
+                b.media_problems()
+                    .map(|e| format!("{}: {e}", path.display())),
+            );
             let objects = match b.objects() {
                 Ok(o) => o.to_vec(),
                 Err(e) => {
