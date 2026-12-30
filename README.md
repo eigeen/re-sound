@@ -122,4 +122,5 @@ real samples and validating object offsets. The local verification set covered
 Dragon’s Dogma 2 (140), Monster Hunter Wilds beta and existing Wilds samples (145).
 Bank 154 was unavailable. No in-game playback was tested. The
 [wwiser](https://github.com/bnnm/wwiser) parser was consulted for format differences
-and used to cross-check output. No implementation code was copied.
+and used to cross-check output. Object definitions under `src/schema` are ported from it;
+see [THIRD_PARTY.md](THIRD_PARTY.md) and [docs/architecture.md](docs/architecture.md).
