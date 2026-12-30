@@ -243,13 +243,16 @@ fn run(args: Cli) -> Result<Value> {
                     Ok(report) => reports.push(json!(report)),
                     Err(e) => {
                         let message = format!("{}:{}: {e}", item.id, item.language);
-                        reports.push(json!({"error": message}));
+                        reports
+                            .push(json!({"id":item.id,"language":item.language,"error": message}));
                         errors.push(message);
                     }
                 }
             }
             if errors.len() == items.len() {
-                return Err(errors.join("; ").into());
+                return Ok(
+                    json!({"reports":reports,"written":[],"error":{"code":"operation","message":errors.join("; ")}}),
+                );
             }
             let written = ws.save(&out)?;
             let mut result = json!({"reports":reports,"written":written});

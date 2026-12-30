@@ -1,7 +1,7 @@
 //! Explicit file sets. No game paths or implicit scans of neighboring folders.
 mod events;
 use crate::{
-    container::{Bank, Header, Key, Media, ObjectInfo, Package, Table, save_new},
+    container::{Bank, Header, Media, ObjectInfo, Package, Table, save_new},
     edit::{Edit, Source, invalid},
     schema::Object,
     tree::Ctx,
@@ -9,12 +9,21 @@ use crate::{
 };
 pub use events::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, Read, Result, Seek},
     path::{Path, PathBuf},
 };
 type Reference = (usize, ObjectInfo, Vec<Source>);
+#[derive(Default)]
+struct Targets {
+    refs: Vec<Reference>,
+    requested: BTreeSet<u32>,
+    // Languages may be split across files. Check full packages and indices separately.
+    packages: HashMap<u32, Vec<usize>>,
+    streams: BTreeSet<u32>,
+    indices: BTreeSet<u32>,
+}
 type Reader = BufReader<File>;
 pub enum Asset {
     Bank(Bank<Reader>),
@@ -39,6 +48,8 @@ pub struct ObjectRef {
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Report {
+    pub id: u32,
+    pub language: u32,
     pub changed: Vec<PathBuf>,
     pub references: Vec<ObjectRef>,
     pub problems: Vec<String>,
@@ -154,11 +165,35 @@ impl Workspace {
             return vec![];
         }
         let mut problems = self.problems.clone();
-        let mut by_id: HashMap<u32, Vec<Reference>> =
-            requests.iter().map(|&(id, _, _)| (id, vec![])).collect();
+        let mut by_id = HashMap::<u32, Targets>::new();
+        for &(id, language, _) in requests {
+            by_id.entry(id).or_default().requested.insert(language);
+        }
         for (file, input) in self.inputs.iter_mut().enumerate() {
-            let Asset::Bank(b) = &mut input.asset else {
-                continue;
+            let b = match &mut input.asset {
+                Asset::Bank(b) => b,
+                Asset::Package(p) => {
+                    match p.media() {
+                        Ok(rows) => {
+                            for row in rows {
+                                if let Some(target) = by_id.get_mut(&(row.key.id as u32)) {
+                                    target
+                                        .packages
+                                        .entry(row.key.language)
+                                        .or_default()
+                                        .push(file);
+                                    if p.header_only() {
+                                        target.indices.insert(row.key.language);
+                                    } else {
+                                        target.streams.insert(row.key.language);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => problems.push(format!("{}: {e}", input.path.display())),
+                    }
+                    continue;
+                }
             };
             let objects = match b.objects() {
                 Ok(rows) => rows.to_vec(),
@@ -174,9 +209,10 @@ impl Workspace {
                             problems.push(format!("{}: {gap}", input.path.display()));
                         }
                         for source in obj.sources() {
-                            let Some(refs) = by_id.get_mut(&source.id) else {
+                            let Some(target) = by_id.get_mut(&source.id) else {
                                 continue;
                             };
+                            let refs = &mut target.refs;
                             if let Some((f, info, sources)) = refs.last_mut()
                                 && *f == file
                                 && info.index == o.index
@@ -191,12 +227,23 @@ impl Workspace {
                 }
             }
         }
-        requests
-            .iter()
-            .map(|&(id, language, path)| {
-                self.replace_indexed(id, language, path, by_id.get_mut(&id).unwrap(), &problems)
-            })
-            .collect()
+        let mut reports: Vec<Result<Report>> = Vec::with_capacity(requests.len());
+        let mut previous = HashMap::new();
+        for &(id, language, path) in requests {
+            let result =
+                self.replace_indexed(id, language, path, by_id.get_mut(&id).unwrap(), &problems);
+            let ordinal = reports.len() + 1;
+            if result.is_ok()
+                && let Some(index) = previous.insert((id, language), reports.len())
+            {
+                let previous: &mut Report = reports[index].as_mut().unwrap();
+                previous.problems.push(format!(
+                    "media {id}:{language} overwritten by request {ordinal}"
+                ));
+            }
+            reports.push(result);
+        }
+        reports
     }
 
     fn replace_indexed(
@@ -204,12 +251,23 @@ impl Workspace {
         id: u32,
         language: u32,
         path: &Path,
-        refs: &mut [Reference],
+        target: &mut Targets,
         problems: &[String],
     ) -> Result<Report> {
+        for (kind, available) in [("package", &target.streams), ("index", &target.indices)] {
+            if !available.is_empty() && !available.contains(&language) {
+                let languages: Vec<_> = available.iter().copied().collect();
+                return Err(invalid(format!(
+                    "{kind} media {id} has languages {languages:?}, requested {language}"
+                )));
+            }
+        }
+        let refs = &mut target.refs;
         let full = Media::File(path.into());
         let length = full.size()?;
         let mut report = Report {
+            id,
+            language,
             problems: problems.to_vec(),
             ..Default::default()
         };
@@ -241,6 +299,12 @@ impl Workspace {
                     let Some(entry) = media.iter().find(|m| m.id == id) else {
                         continue;
                     };
+                    if target.requested.len() > 1 {
+                        return Err(invalid(format!(
+                            "{location}: bank media {id} cannot be replaced for multiple languages {:?}",
+                            target.requested
+                        )));
+                    }
                     b.check_media_edit()?;
                     let prefetch = b.is_prefetch(id)? || (prefetch_ref && !embedded_ref);
                     let replacement = if prefetch {
@@ -262,27 +326,10 @@ impl Workspace {
                     plan.push((i, replacement));
                 }
                 Asset::Package(p) => {
-                    let media = match p.media() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            report.problems.push(format!("{location}: {e}"));
-                            continue;
-                        }
+                    let Some(files) = target.packages.get(&language) else {
+                        continue;
                     };
-                    let n = media
-                        .iter()
-                        .filter(|m| m.key == Key::media(id, language))
-                        .count();
-                    if n == 0 {
-                        let languages: Vec<_> = media
-                            .iter()
-                            .filter(|m| m.key.id == u64::from(id))
-                            .map(|m| m.key.language)
-                            .collect();
-                        if !languages.is_empty() {
-                            report.problems.push(format!("{location}: media {id} has languages {languages:?}, requested {language}"));
-                        }
-                    }
+                    let n = files.iter().filter(|&&f| f == i).count();
                     if n > 1 {
                         return Err(invalid("ambiguous package media"));
                     }

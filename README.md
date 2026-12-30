@@ -56,7 +56,7 @@ re-sound wem fix IN OUT [--loop START:END]
 [{"id":123,"language":1,"wem":"voice/a.wem"},{"id":456,"wem":"b.wem"}]
 ```
 
-库的 `Workspace::replace_many(&[(id, language, path)])` 每批只扫描一次引用，按输入顺序返回逐项结果。单条失败不撤销其他成功替换。CLI 在部分成功时写出成功项，返回非零退出码和 `error.code = "partial"`，详情见 `reports` 和 `written`。输出文件写入失败仍按整批回退。
+库的 `Workspace::replace_many(&[(id, language, path)])` 每批只扫描一次引用，按输入顺序返回逐项结果。每项报告包含 `id` 和 `language`。同一 ID 和语言重复时，以最后一次成功替换为准，前一项的 `problems` 标明被谁覆盖。不同语言共用同一 bank 条目时，该 ID 的请求全部失败。完整包或索引中存在该 ID 却没有请求语言时，该项列出可用语言并跳过所有文件。单条失败不撤销其他成功替换。CLI 在部分成功时写出成功项，返回非零退出码和 `error.code = "partial"`，详情见 `reports` 和 `written`。输出文件写入失败仍按整批回退。
 
 `events` 的 `loops` 只取播放对象自身的 Loop，0 表示无限，Sound 没有该属性或播放对象为 MusicTrack 时返回 null。`wem info` 对 Wwise Opus（0x3041）按 48 kHz 报告样本数和 `duration_ms`，字段位置参考 [vgmstream 的 Wwise 解析器](https://github.com/vgmstream/vgmstream/blob/master/src/meta/wwise.c)。
 

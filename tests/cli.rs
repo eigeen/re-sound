@@ -243,3 +243,86 @@ fn wwise_opus_duration_uses_decoded_frames_not_packet_count_or_source_rate() {
     assert_eq!(info["samples"], 72000);
     assert_eq!(info["duration_ms"], 1500.0);
 }
+
+#[test]
+fn language_mismatch_rejects_the_whole_item_before_touching_the_bank() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("bank"), bank(LE, 145, Some(b"old"), &[])).unwrap();
+    let mut p = Package::open(Cursor::new(package(LE))).unwrap();
+    p.add_media(7, 3, vec![1; 8].into()).unwrap();
+    p.add_media(8, 0, vec![2; 8].into()).unwrap();
+    let mut data = vec![];
+    p.pack(&mut data).unwrap();
+    fs::write(d.join("p"), data).unwrap();
+    fs::write(d.join("w"), b"new").unwrap();
+    let output = run(
+        d,
+        &[
+            "--json", "replace", "bank", "p", "--media", "7=w", "--media", "8=w", "--out", "out",
+        ],
+    );
+    assert!(!output.status.success());
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = &v["reports"];
+    assert_eq!(rows[0]["id"], 7);
+    assert_eq!(rows[0]["language"], 0);
+    assert!(rows[0]["error"].as_str().unwrap().contains("languages [3]"));
+    assert_eq!(rows[1]["id"], 8);
+    assert_eq!(rows[1]["language"], 0);
+    assert!(!d.join("out/bank").exists());
+    json(d, &["extract", "out/p", "--out", "saved"]);
+    assert_eq!(fs::read(d.join("saved/7_3.wem")).unwrap(), [1; 8]);
+    assert_eq!(fs::read(d.join("saved/8_0.wem")).unwrap(), b"new");
+}
+
+#[test]
+fn multiple_languages_require_independent_payloads_and_duplicates_warn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("bank"), bank(LE, 145, Some(b"old"), &[])).unwrap();
+    let mut p = Package::open(Cursor::new(package(LE))).unwrap();
+    for lang in [1, 2] {
+        p.add_media(7, lang, vec![1; 8].into()).unwrap();
+    }
+    let mut data = vec![];
+    p.pack(&mut data).unwrap();
+    fs::write(d.join("p"), data).unwrap();
+    fs::write(d.join("x"), b"first").unwrap();
+    fs::write(d.join("y"), b"second").unwrap();
+    let output = run(
+        d,
+        &[
+            "--json", "replace", "bank", "p", "--media", "7:1=x", "--media", "7:2=y", "--out",
+            "conflict",
+        ],
+    );
+    assert!(!output.status.success());
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for i in 0..2 {
+        assert_eq!(v["reports"][i]["language"], i + 1);
+        assert!(
+            v["reports"][i]["error"]
+                .as_str()
+                .unwrap()
+                .contains("multiple languages")
+        );
+    }
+    assert!(!d.join("conflict").exists());
+    let v = json(
+        d,
+        &[
+            "replace", "p", "--media", "7:1=x", "--media", "7:2=y", "--media", "7:2=x", "--out",
+            "out",
+        ],
+    );
+    assert!(
+        v["reports"][1]["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("overwritten by request 3")
+    );
+    assert_eq!(v["reports"][2]["language"], 2);
+    json(d, &["extract", "out/p", "--out", "saved"]);
+    assert_eq!(fs::read(d.join("saved/7_2.wem")).unwrap(), b"first");
+}
