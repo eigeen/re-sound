@@ -58,6 +58,27 @@ pub fn sound(id: u32, stream: u8, len: u32) -> Vec<u8> {
     s.extend(7u32.to_le_bytes());
     s.extend(len.to_le_bytes());
     s.push(0);
-    s.extend([0; 33]);
+    s.extend([0; 32]);
     s
+}
+
+pub fn vorbis() -> Vec<u8> {
+    let mut fmt = vec![0; 66];
+    fmt[..2].copy_from_slice(&65535u16.to_le_bytes());
+    fmt[2] = 2;
+    fmt[4..8].copy_from_slice(&48000u32.to_le_bytes());
+    fmt[24..28].copy_from_slice(&5000u32.to_le_bytes());
+    fmt[64] = 8;
+    fmt[65] = 11;
+    let mut b = b"RIFF\0\0\0\0WAVE".to_vec();
+    chunk(&mut b, Endian::Little, b"fmt ", &fmt);
+    chunk(
+        &mut b,
+        Endian::Little,
+        b"data",
+        &[2, 0, 0, 9, 2, 0, 1, 9].repeat(10),
+    );
+    let n = b.len() - 8;
+    b[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+    b
 }

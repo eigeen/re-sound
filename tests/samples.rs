@@ -55,6 +55,10 @@ fn check(path: &Path) -> io::Result<usize> {
                 let data = b.object_bytes(o.index)?;
                 let mut obj = Object::decode_at(&ctx, o.kind, &data, o.offset);
                 assert!(obj.gap.is_none(), "{} {:?}", path.display(), obj.gap);
+                if obj.kind == 12 {
+                    let analysis = obj.analysis(&ctx).unwrap();
+                    assert_eq!(analysis.arguments.len(), analysis.tree_depth as usize);
+                }
                 assert!(obj.encode(&ctx, data.len()).unwrap() == data);
             }
             if h.version < 173

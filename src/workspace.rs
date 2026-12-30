@@ -1,0 +1,383 @@
+//! Explicit file sets. No game paths or implicit scans of neighboring folders.
+mod events;
+use crate::{
+    container::{Bank, Header, Key, Media, Package, save_new},
+    edit::{Edit, invalid},
+    schema::Object,
+    tree::Ctx,
+    wem,
+};
+pub use events::*;
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, BufReader, Read, Result, Seek},
+    path::{Path, PathBuf},
+};
+type Reader = BufReader<File>;
+pub enum Asset {
+    Bank(Bank<Reader>),
+    Package(Package<Reader>),
+}
+pub struct Input {
+    pub path: PathBuf,
+    pub asset: Asset,
+}
+#[derive(Default)]
+pub struct Workspace {
+    pub inputs: Vec<Input>,
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ObjectRef {
+    pub file: usize,
+    pub index: usize,
+}
+#[derive(Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Report {
+    pub changed: Vec<PathBuf>,
+    pub references: Vec<ObjectRef>,
+    pub problems: Vec<String>,
+    pub missing_stream: bool,
+    pub missing_references: bool,
+}
+impl From<Header> for Ctx {
+    fn from(h: Header) -> Self {
+        Self {
+            version: h.version,
+            endian: h.endian,
+            feedback: h.feedback,
+        }
+    }
+}
+impl Asset {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut r = BufReader::new(File::open(path)?);
+        let mut magic = [0; 4];
+        r.read_exact(&mut magic)?;
+        r.rewind()?;
+        match &magic {
+            b"BKHD" => Ok(Self::Bank(Bank::open(r)?)),
+            b"AKPK" => Ok(Self::Package(Package::open(r)?)),
+            _ => Err(invalid("expected BKHD or AKPK")),
+        }
+    }
+    pub fn dirty(&self) -> bool {
+        match self {
+            Self::Bank(b) => b.dirty(),
+            Self::Package(p) => p.dirty(),
+        }
+    }
+}
+pub fn decode<R: Read + Seek>(bank: &mut Bank<R>, index: usize) -> Result<(Ctx, Object, usize)> {
+    let ctx = bank.basic()?.into();
+    let info = *bank
+        .objects()?
+        .get(index)
+        .ok_or_else(|| invalid("missing object"))?;
+    let bytes = bank.object_bytes(index)?;
+    Ok((
+        ctx,
+        Object::decode_at(&ctx, info.kind, &bytes, info.offset),
+        bytes.len(),
+    ))
+}
+impl Workspace {
+    pub fn open(paths: &[impl AsRef<Path>]) -> Result<Self> {
+        let mut ws = Self::default();
+        for p in paths {
+            let path = p.as_ref().to_path_buf();
+            match Asset::open(&path) {
+                Ok(asset) => {
+                    if let Asset::Bank(b) = &asset
+                        && let Some(problem) = b.problem()
+                    {
+                        ws.problems.push(format!("{}: {problem}", path.display()));
+                    }
+                    ws.inputs.push(Input { path, asset });
+                }
+                Err(e) => ws.problems.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if ws.inputs.is_empty() {
+            return Err(invalid(format!(
+                "no readable inputs: {}",
+                ws.problems.join(", ")
+            )));
+        }
+        Ok(ws)
+    }
+    pub fn bank(&mut self, file: usize) -> Result<&mut Bank<Reader>> {
+        match self.inputs.get_mut(file) {
+            Some(Input {
+                asset: Asset::Bank(b),
+                ..
+            }) => Ok(b),
+            _ => Err(invalid("expected bank")),
+        }
+    }
+    pub fn edit(&mut self, target: ObjectRef, edits: &[Edit]) -> Result<()> {
+        let b = self.bank(target.file)?;
+        let (ctx, mut object, len) = decode(b, target.index)?;
+        let data = object.apply(&ctx, len, edits).map_err(|e| {
+            invalid(format!(
+                "HIRC[{}] {:?}: {e}",
+                target.index,
+                object.root.get("ulID")
+            ))
+        })?;
+        b.set_object_bytes(target.index, data)
+    }
+    /// Stage all matching payloads before touching any references. A broken reference
+    /// is reported independently and never invalidates a successful payload change.
+    pub fn replace_media(&mut self, id: u32, language: u32, path: &Path) -> Result<Report> {
+        let full = Media::File(path.into());
+        let length = full.size()?;
+        let mut report = Report {
+            problems: self.problems.clone(),
+            ..Default::default()
+        };
+        let mut plan = vec![];
+        let mut sizes = std::collections::BTreeMap::<bool, (u32, bool)>::new();
+        let mut stream = false;
+        let mut prefix = false;
+        let mut has_package = false;
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            let location = input.path.display();
+            match &mut input.asset {
+                Asset::Bank(b) => {
+                    let media = match b.media() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            report.problems.push(format!("{location}: {e}"));
+                            continue;
+                        }
+                    };
+                    let Some(entry) = media.iter().find(|m| m.id == id) else {
+                        continue;
+                    };
+                    b.check_media_edit()?;
+                    let prefetch = b.is_prefetch(id)?;
+                    let replacement = if prefetch {
+                        prefix = true;
+                        let info = wem::inspect(BufReader::new(File::open(path)?))?;
+                        let end = info
+                            .packet_end
+                            .ok_or_else(|| invalid("unknown prefetch packet layout"))?;
+                        Media::Prefix(path.into(), entry.len.max(end).min(length))
+                    } else {
+                        full.clone()
+                    };
+                    let new_len = replacement.size()?;
+                    let state = sizes.entry(prefetch).or_insert((new_len, false));
+                    if state.0 != new_len {
+                        return Err(invalid("ambiguous reference size across banks"));
+                    }
+                    state.1 |= entry.len != new_len;
+                    plan.push((i, replacement));
+                }
+                Asset::Package(p) => {
+                    let media = match p.media() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            report.problems.push(format!("{location}: {e}"));
+                            continue;
+                        }
+                    };
+                    let n = media
+                        .iter()
+                        .filter(|m| m.key == Key::media(id, language))
+                        .count();
+                    if n > 1 {
+                        return Err(invalid("ambiguous package media"));
+                    }
+                    if n == 1 {
+                        has_package = true;
+                        stream |= !p.header_only();
+                        plan.push((i, full.clone()));
+                    }
+                }
+            }
+        }
+        if plan.is_empty() {
+            return Err(invalid(format!(
+                "media {id}:{language} not found: {}",
+                report.problems.join(", ")
+            )));
+        }
+        for (i, data) in plan {
+            let input = &mut self.inputs[i];
+            match &mut input.asset {
+                Asset::Bank(b) => {
+                    b.replace_media(id, data)?;
+                }
+                Asset::Package(p) => {
+                    p.replace_media(id, language, data)?;
+                }
+            }
+            report.changed.push(input.path.clone());
+        }
+        report.missing_stream = (prefix || has_package) && !stream;
+        let mut found = false;
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            let Asset::Bank(b) = &mut input.asset else {
+                continue;
+            };
+            if !b.has(b"HIRC") {
+                continue;
+            }
+            let refs = match b.objects() {
+                Ok(o) => o.to_vec(),
+                Err(e) => {
+                    report
+                        .problems
+                        .push(format!("{}: {e}", input.path.display()));
+                    continue;
+                }
+            };
+            for o in refs.into_iter().filter(|o| matches!(o.kind, 2 | 11)) {
+                let mut update = || -> Result<()> {
+                    let (ctx, mut obj, len) = decode(b, o.index)?;
+                    if let Some(gap) = &obj.gap {
+                        report
+                            .problems
+                            .push(format!("{}: {gap}", input.path.display()));
+                    }
+                    let mut target = None;
+                    for source in obj.sources().into_iter().filter(|s| s.id == id) {
+                        found = true;
+                        if source.stream == 2 {
+                            report.missing_stream |= !stream;
+                            continue;
+                        }
+                        let prefetch = source.stream == 1;
+                        report.missing_stream |= prefetch && !stream;
+                        let Some(&(new_len, changed)) = sizes.get(&prefetch) else {
+                            report.problems.push(format!(
+                                "{} HIRC {} missing {} media {id}",
+                                input.path.display(),
+                                o.id,
+                                if prefetch { "prefetch" } else { "embedded" }
+                            ));
+                            continue;
+                        };
+                        if changed && source.memory_size != new_len {
+                            target = Some(new_len)
+                        }
+                    }
+                    if let Some(n) = target {
+                        let data = obj.sync_size(&ctx, len, id, n)?;
+                        b.set_object_bytes(o.index, data)?;
+                        report.references.push(ObjectRef {
+                            file: i,
+                            index: o.index,
+                        });
+                        if !report.changed.contains(&input.path) {
+                            report.changed.push(input.path.clone())
+                        }
+                    }
+                    Ok(())
+                };
+                if let Err(e) = update() {
+                    report.problems.push(format!(
+                        "{} HIRC {} at {:#x}: {e}",
+                        input.path.display(),
+                        o.id,
+                        o.offset
+                    ))
+                }
+            }
+        }
+        report.missing_references = !found;
+        Ok(report)
+    }
+
+    /// Only modified files are published. Colliding filenames keep their distinct relative directories.
+    pub fn save(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let paths: Vec<_> = self
+            .inputs
+            .iter()
+            .filter(|i| i.asset.dirty())
+            .map(|i| i.path.clone())
+            .collect();
+        let outputs = destinations(&paths, dir)?;
+        let mut published = Publication::default();
+        for (input, dest) in self
+            .inputs
+            .iter_mut()
+            .filter(|i| i.asset.dirty())
+            .zip(outputs)
+        {
+            published.write(&dest, |w| match &mut input.asset {
+                Asset::Bank(b) => b.save(w),
+                Asset::Package(p) => p.save(w),
+            })?;
+        }
+        Ok(published.finish())
+    }
+}
+
+fn destinations(paths: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut names = HashSet::new();
+    let mut outputs = vec![];
+    for p in paths {
+        let name = p.file_name().ok_or_else(|| invalid("invalid filename"))?;
+        let mut dest = dir.join(name);
+        if paths
+            .iter()
+            .filter(|p| p.file_name() == Some(name))
+            .nth(1)
+            .is_some()
+        {
+            let canonical = fs::canonicalize(p)?;
+            let mut ancestors = canonical.ancestors().skip(1);
+            let mut parent = ancestors.next().ok_or_else(|| invalid("missing parent"))?;
+            for other in paths.iter().filter(|x| x.file_name() == Some(name)) {
+                let other = fs::canonicalize(other)?;
+                while !other.starts_with(parent) {
+                    parent = ancestors
+                        .next()
+                        .ok_or_else(|| invalid("no common output root"))?;
+                }
+            }
+            dest = dir.join(canonical.strip_prefix(parent).unwrap());
+        }
+        if !names.insert(dest.clone()) || dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                dest.display().to_string(),
+            ));
+        }
+        outputs.push(dest)
+    }
+    Ok(outputs)
+}
+#[derive(Default)]
+pub struct Publication(Vec<PathBuf>);
+impl Publication {
+    pub fn write(
+        &mut self,
+        path: &Path,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        save_new(path, write).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+        self.0.push(path.into());
+        Ok(())
+    }
+    pub fn finish(mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.0)
+    }
+}
+impl Drop for Publication {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}

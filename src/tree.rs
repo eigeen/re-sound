@@ -273,3 +273,121 @@ fn put(
     }
     Ok(())
 }
+
+impl Node {
+    /// Paths use slash separators. Array items are zero-based; repeated siblings use name[index].
+    pub fn at_path_mut(&mut self, path: &str) -> Option<&mut Self> {
+        let mut node = self;
+        for segment in path.trim_start_matches('/').split('/') {
+            let children = node.children_mut();
+            node = if let Ok(index) = segment.parse::<usize>() {
+                children.get_mut(index)?
+            } else if let Some((name, index)) =
+                segment.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+            {
+                children
+                    .iter_mut()
+                    .filter(|c| c.name == name)
+                    .nth(index.parse().ok()?)?
+            } else {
+                let mut found = children.iter_mut().filter(|c| c.name == segment);
+                let item = found.next()?;
+                if found.next().is_some() {
+                    return None;
+                }
+                item
+            };
+        }
+        Some(node)
+    }
+    /// Build formatted paths only on demand. Visit columnar lists in wire order.
+    pub fn trace(&self, endian: Endian) -> Result<Vec<Trace>, Overflow> {
+        fn group(
+            nodes: &[Node],
+            base: &str,
+            range: std::ops::Range<usize>,
+            out: &mut Vec<Trace>,
+            e: Endian,
+        ) -> Result<(), Overflow> {
+            for i in range {
+                let Some(n) = nodes.get(i) else { break };
+                let mut path = if base.is_empty() {
+                    n.name.into()
+                } else {
+                    format!("{base}/{}", n.name)
+                };
+                if nodes.iter().filter(|c| c.name == n.name).nth(1).is_some() {
+                    path.push_str(&format!(
+                        "[{}]",
+                        nodes[..i].iter().filter(|c| c.name == n.name).count()
+                    ))
+                }
+                match &n.body {
+                    Body::Field { ty, value } => {
+                        let mut raw = vec![];
+                        put(n.name, *ty, value, e, &mut raw)?;
+                        let offset = out.last().map_or(0, |t| t.offset + t.raw.len());
+                        let display = match value {
+                            Value::Bits(v) => match ty {
+                                Ty::F32 => f32::from_bits(*v as u32).to_string(),
+                                Ty::F64 => f64::from_bits(*v).to_string(),
+                                Ty::S8 => (*v as i8).to_string(),
+                                Ty::S16 => (*v as i16).to_string(),
+                                Ty::S32 => (*v as i32).to_string(),
+                                _ => v.to_string(),
+                            },
+                            Value::Bytes(b) => format!("{} bytes", b.len()),
+                        };
+                        out.push(Trace {
+                            offset,
+                            path,
+                            ty: *ty,
+                            raw,
+                            display,
+                        })
+                    }
+                    Body::List(l) => {
+                        let mut from = 0;
+                        let columns = if l.columns.is_empty() {
+                            &[usize::MAX][..]
+                        } else {
+                            &l.columns
+                        };
+                        for width in columns {
+                            for (index, item) in l.items.iter().enumerate() {
+                                group(
+                                    item.children(),
+                                    &format!("{path}/{index}"),
+                                    from..from + width,
+                                    out,
+                                    e,
+                                )?;
+                            }
+                            from += width;
+                        }
+                    }
+                    _ => group(n.children(), &path, 0..n.children().len(), out, e)?,
+                }
+            }
+            Ok(())
+        }
+        let mut out = vec![];
+        group(
+            self.children(),
+            "",
+            0..self.children().len(),
+            &mut out,
+            endian,
+        )?;
+        Ok(out)
+    }
+}
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Trace {
+    pub offset: usize,
+    pub path: String,
+    pub ty: Ty,
+    pub raw: Vec<u8>,
+    pub display: String,
+}
