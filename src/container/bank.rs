@@ -304,9 +304,55 @@ impl<R: Read + Seek> Bank<R> {
         self.entries()?;
         Ok(())
     }
-    pub fn replace_media(&mut self, id: u32, m: Media) -> Result<Change> {
+    fn media_layout(
+        &mut self,
+        alignment: u64,
+        change: Option<(usize, u32)>,
+    ) -> Result<(Vec<u32>, u32)> {
+        // An invalid range may still point at meaningful bytes. Keep the original
+        // DATA intact, and append only new payloads without legitimizing a bad range.
+        let original = if self.preserve_data {
+            Some(self.chunk(b"DATA")?)
+        } else {
+            None
+        };
+        let mut pos = original.map_or(0, |c| u64::from(c.len));
+        let mut first_invalid_end = u64::MAX;
+        let mut offsets = vec![];
+        for (i, e) in self.entries()?.iter().enumerate() {
+            let replacement = change.filter(|(index, _)| *index == i).map(|(_, len)| len);
+            if let Some(c) = original
+                && e.data.media.is_none()
+                && replacement.is_none()
+            {
+                let off = e.data.offset - c.offset;
+                let end = off + u64::from(e.data.len);
+                if end > u64::from(c.len) {
+                    first_invalid_end = first_invalid_end.min(end);
+                }
+                offsets.push(narrow(off)?);
+                continue;
+            }
+            pos = pos.next_multiple_of(alignment);
+            offsets.push(narrow(pos)?);
+            pos += u64::from(replacement.unwrap_or(e.data.len));
+        }
+        if pos >= first_invalid_end {
+            return Err(invalid("replacement would overlap an invalid DIDX range"));
+        }
+        Ok((offsets, narrow(pos)?))
+    }
+    pub(crate) fn check_replacement(&mut self, id: u32, len: u32) -> Result<usize> {
         self.check_media_edit()?;
         let i = self.find(id)?;
+        if self.preserve_data {
+            let alignment = self.header()?.alignment;
+            self.media_layout(alignment.into(), Some((i, len)))?;
+        }
+        Ok(i)
+    }
+    pub fn replace_media(&mut self, id: u32, m: Media) -> Result<Change> {
+        let i = self.check_replacement(id, m.size()?)?;
         let data = &mut self.entries()?[i].data;
         let old_len = data.len;
         data.replace(m)?;
@@ -431,38 +477,12 @@ impl<R: Read + Seek> Bank<R> {
                     }),
                 );
             }
-            // An invalid range may still point at meaningful bytes. Keep the original
-            // DATA intact, and append only new payloads without legitimizing a bad range.
-            let original = if self.preserve_data {
-                Some(self.chunk(b"DATA")?)
-            } else {
-                None
-            };
-            let mut pos = original.map_or(0, |c| u64::from(c.len));
-            let mut first_invalid_end = u64::MAX;
-            for e in self.entries()? {
-                if let Some(c) = original
-                    && e.data.media.is_none()
-                {
-                    let off = e.data.offset - c.offset;
-                    let end = off + u64::from(e.data.len);
-                    if end > u64::from(c.len) {
-                        first_invalid_end = first_invalid_end.min(end);
-                    }
-                    offsets.push(narrow(off)?);
-                    continue;
-                }
-                pos = pos.next_multiple_of(alignment);
-                offsets.push(narrow(pos)?);
-                pos += e.data.len as u64;
-            }
-            if pos >= first_invalid_end {
-                return Err(invalid("replacement would overlap an invalid DIDX range"));
-            }
+            let (planned, data_len) = self.media_layout(alignment, None)?;
+            offsets = planned;
             for c in &mut chunks {
                 match &c.tag {
                     b"DIDX" => c.len = narrow(offsets.len() as u64 * 12)?,
-                    b"DATA" => c.len = narrow(pos)?,
+                    b"DATA" => c.len = data_len,
                     _ => {}
                 }
             }

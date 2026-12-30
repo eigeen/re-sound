@@ -1,5 +1,5 @@
 use super::*;
-use crate::{edit::Source, tree::Node};
+use crate::{edit::Number, tree::Node};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -16,12 +16,15 @@ pub struct EventMedia {
     pub sound_id: u32,
     pub sound_bank: PathBuf,
     pub source: Source,
+    /// Sound loop count. Zero means infinite, None means absent or MusicTrack.
+    pub loops: Option<i64>,
     pub locations: Vec<Location>,
 }
 struct Target {
     file: usize,
     edges: Vec<u32>,
     sources: Vec<Source>,
+    loops: Option<i64>,
 }
 fn ids(n: &Node, list: &str, field: &str) -> Vec<u32> {
     n.find(list)
@@ -84,7 +87,7 @@ impl Workspace {
                 .into_iter()
                 .filter(|o| matches!(o.kind,2..=7|9..=13|15))
             {
-                let (_, obj, _) = match decode(b, o.index) {
+                let (ctx, obj, _) = match decode(b, o.index) {
                     Ok(v) => v,
                     Err(e) => {
                         self.problems
@@ -123,6 +126,13 @@ impl Workspace {
                     file,
                     edges,
                     sources: obj.sources(),
+                    loops: if o.kind == 2
+                        && let Some(Number::Integer(count)) = obj.property(&ctx, "Loop")
+                    {
+                        Some(count)
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -157,6 +167,7 @@ impl Workspace {
                             sound_id: id,
                             sound_bank: self.inputs[target.file].path.clone(),
                             source,
+                            loops: target.loops,
                             locations,
                         })
                     }

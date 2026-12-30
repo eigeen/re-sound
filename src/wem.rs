@@ -22,6 +22,7 @@ pub struct Info {
     pub sample_rate: u32,
     pub channel_config: Option<u32>,
     pub samples: Option<u32>,
+    pub duration_ms: Option<f64>,
     pub loop_points: Option<(u32, u32)>,
     pub first_packet: Option<u32>,
     pub packet_end: Option<u32>,
@@ -56,6 +57,7 @@ pub fn inspect(mut r: impl Read) -> Result<Info> {
                     sample_rate: u32_at(&f, 4)?,
                     channel_config: u32_at(&f, 20).ok(),
                     samples: fact,
+                    duration_ms: None,
                     loop_points: points,
                     first_packet: None,
                     packet_end: None,
@@ -75,6 +77,16 @@ pub fn inspect(mut r: impl Read) -> Result<Info> {
                     }
                     info.first_packet = Some((pos + offset) as u32);
                     info.packet_end = Some((pos + end) as u32);
+                }
+                if codec == 0x3041 {
+                    // Wwise Opus decodes at 48 kHz irrespective of the original source rate.
+                    info.sample_rate = 48_000;
+                    info.samples = Some(u32_at(&f, 0x18)?);
+                }
+                if info.sample_rate > 0 {
+                    info.duration_ms = info
+                        .samples
+                        .map(|n| f64::from(n) * 1000.0 / f64::from(info.sample_rate));
                 }
                 return Ok(info);
             }

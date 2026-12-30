@@ -160,6 +160,11 @@ fn bad_didx_rows_do_not_hide_good_audio_or_get_repaired_by_accident() {
         .unwrap();
     assert_eq!(payload, [1; 21]);
     assert_eq!(next.media_problems().count(), 2);
-    next.replace_media(7, vec![1; 1024].into()).unwrap();
-    assert!(next.save(&mut vec![]).is_err());
+    assert!(next.replace_media(7, vec![1; 1024].into()).is_err());
+    let mut saved = vec![];
+    next.save(&mut saved).unwrap();
+    assert_eq!(
+        Bank::open(Cursor::new(saved)).unwrap().media().unwrap()[0].len,
+        21
+    );
 }

@@ -50,6 +50,8 @@ fn lazy_queries_trace_and_edit() {
     );
     let events = json(d, &["events", "a", "--media", "7", "--id", "1"]);
     assert_eq!(events["events"][0]["sound_id"], 3);
+    assert_eq!(events["events"][0]["loops"], Value::Null);
+    assert!(events["events"][0].get("loops").is_some());
     assert_eq!(events["events"][0]["locations"][0]["path"], "a");
     assert_eq!(
         json(d, &["objects", "a", "--kind", "2"])["objects"]
@@ -74,6 +76,7 @@ fn lazy_queries_trace_and_edit() {
     );
     fs::write(d.join("edits"),r#"[{"object":3,"edits":[{"op":"set_loop","count":2},{"op":"set_prop","prop":"Volume","value":-6}]}]"#).unwrap();
     json(d, &["edit", "a", "--edits", "edits", "--out", "edited"]);
+    assert_eq!(json(d, &["events", "edited/a"])["events"][0]["loops"], 2);
     let obj = json(d, &["object", "edited/a", "3", "--trace"]);
     let trace = obj["trace"].as_array().unwrap();
     assert!(trace.iter().any(
@@ -164,4 +167,79 @@ fn wem_commands_do_not_clobber() {
             .success()
     );
     assert!(!d.join("bad").exists())
+}
+
+#[test]
+fn manifest_failure_does_not_publish_a_conflicting_payload_or_block_other_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut broken = bank(LE, 145, None, &[]);
+    let rows = [7u32, 0, 3, 9, 3, 2]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    chunk(&mut broken, LE, b"DIDX", &rows);
+    chunk(&mut broken, LE, b"DATA", b"abc");
+    fs::write(d.join("broken"), broken).unwrap();
+    let mut p = Package::open(Cursor::new(package(LE))).unwrap();
+    p.add_media(7, 0, vec![1; 3].into()).unwrap();
+    p.add_media(8, 2, vec![2; 3].into()).unwrap();
+    let mut data = vec![];
+    p.pack(&mut data).unwrap();
+    fs::write(d.join("p"), data).unwrap();
+    fs::create_dir(d.join("batch")).unwrap();
+    fs::write(d.join("batch/new.wem"), [4; 10]).unwrap();
+    fs::write(
+        d.join("batch/list.json"),
+        r#"[{"id":7,"wem":"new.wem"},{"id":8,"language":2,"wem":"new.wem"}]"#,
+    )
+    .unwrap();
+    let output = run(
+        d,
+        &[
+            "--json",
+            "replace",
+            "p",
+            "broken",
+            "--manifest",
+            "batch/list.json",
+            "--out",
+            "out",
+        ],
+    );
+    assert!(!output.status.success());
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "partial");
+    assert!(
+        v["reports"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid DIDX")
+    );
+    assert!(!d.join("out/broken").exists());
+    json(d, &["extract", "out/p", "--out", "saved"]);
+    assert_eq!(fs::read(d.join("saved/7_0.wem")).unwrap(), [1; 3]);
+    assert_eq!(fs::read(d.join("saved/8_2.wem")).unwrap(), [4; 10]);
+}
+
+#[test]
+fn wwise_opus_duration_uses_decoded_frames_not_packet_count_or_source_rate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut fmt = [0; 36];
+    fmt[..8].copy_from_slice(&[0x41, 0x30, 2, 0, 0x44, 0xac, 0, 0]);
+    fmt[16] = 16;
+    fmt[24..28].copy_from_slice(&72000u32.to_le_bytes());
+    fmt[28] = 75;
+    fmt[34] = 1;
+    let mut wem = b"RIFF\0\0\0\0WAVE".to_vec();
+    chunk(&mut wem, LE, b"fmt ", &fmt);
+    chunk(&mut wem, LE, b"seek", &[0; 150]);
+    chunk(&mut wem, LE, b"data", &[]);
+    let size = (wem.len() - 8) as u32;
+    wem[4..8].copy_from_slice(&size.to_le_bytes());
+    fs::write(d.join("opus"), wem).unwrap();
+    let info = &json(d, &["wem", "info", "opus"])["files"][0]["info"];
+    assert_eq!(info["samples"], 72000);
+    assert_eq!(info["duration_ms"], 1500.0);
 }

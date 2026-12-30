@@ -1,19 +1,20 @@
 //! Explicit file sets. No game paths or implicit scans of neighboring folders.
 mod events;
 use crate::{
-    container::{Bank, Header, Key, Media, Package, Table, save_new},
-    edit::{Edit, invalid},
+    container::{Bank, Header, Key, Media, ObjectInfo, Package, Table, save_new},
+    edit::{Edit, Source, invalid},
     schema::Object,
     tree::Ctx,
     wem,
 };
 pub use events::*;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, Read, Result, Seek},
     path::{Path, PathBuf},
 };
+type Reference = (usize, ObjectInfo, Vec<Source>);
 type Reader = BufReader<File>;
 pub enum Asset {
     Bank(Bank<Reader>),
@@ -143,15 +144,18 @@ impl Workspace {
     /// Inspect references to distinguish complete prefetch data from embedded media,
     /// then stage all payloads before updating sizes. Broken references are reported independently.
     pub fn replace_media(&mut self, id: u32, language: u32, path: &Path) -> Result<Report> {
-        let full = Media::File(path.into());
-        let length = full.size()?;
-        let mut report = Report {
-            problems: self.problems.clone(),
-            ..Default::default()
-        };
-        // A short replacement can fill a prefetch slot with a complete RIFF.
-        // Collect only matching references, never retain entire decoded trees.
-        let mut refs = vec![];
+        self.replace_many(&[(id, language, path)]).pop().unwrap()
+    }
+
+    /// Scan HIRC once for the entire batch. Results follow request order.
+    /// Successful changes remain staged if another request fails.
+    pub fn replace_many(&mut self, requests: &[(u32, u32, &Path)]) -> Vec<Result<Report>> {
+        if requests.is_empty() {
+            return vec![];
+        }
+        let mut problems = self.problems.clone();
+        let mut by_id: HashMap<u32, Vec<Reference>> =
+            requests.iter().map(|&(id, _, _)| (id, vec![])).collect();
         for (file, input) in self.inputs.iter_mut().enumerate() {
             let Asset::Bank(b) = &mut input.asset else {
                 continue;
@@ -159,9 +163,7 @@ impl Workspace {
             let objects = match b.objects() {
                 Ok(rows) => rows.to_vec(),
                 Err(e) => {
-                    report
-                        .problems
-                        .push(format!("{}: {e}", input.path.display()));
+                    problems.push(format!("{}: {e}", input.path.display()));
                     continue;
                 }
             };
@@ -169,24 +171,48 @@ impl Workspace {
                 match decode(b, o.index) {
                     Ok((_, obj, _)) => {
                         if let Some(gap) = &obj.gap {
-                            report
-                                .problems
-                                .push(format!("{}: {gap}", input.path.display()));
+                            problems.push(format!("{}: {gap}", input.path.display()));
                         }
-                        let sources: Vec<_> =
-                            obj.sources().into_iter().filter(|s| s.id == id).collect();
-                        if !sources.is_empty() {
-                            refs.push((file, o, sources));
+                        for source in obj.sources() {
+                            let Some(refs) = by_id.get_mut(&source.id) else {
+                                continue;
+                            };
+                            if let Some((f, info, sources)) = refs.last_mut()
+                                && *f == file
+                                && info.index == o.index
+                            {
+                                sources.push(source);
+                            } else {
+                                refs.push((file, o, vec![source]));
+                            }
                         }
                     }
-                    Err(e) => {
-                        report
-                            .problems
-                            .push(format!("{} HIRC {}: {e}", input.path.display(), o.id))
-                    }
+                    Err(e) => problems.push(format!("{} HIRC {}: {e}", input.path.display(), o.id)),
                 }
             }
         }
+        requests
+            .iter()
+            .map(|&(id, language, path)| {
+                self.replace_indexed(id, language, path, by_id.get_mut(&id).unwrap(), &problems)
+            })
+            .collect()
+    }
+
+    fn replace_indexed(
+        &mut self,
+        id: u32,
+        language: u32,
+        path: &Path,
+        refs: &mut [Reference],
+        problems: &[String],
+    ) -> Result<Report> {
+        let full = Media::File(path.into());
+        let length = full.size()?;
+        let mut report = Report {
+            problems: problems.to_vec(),
+            ..Default::default()
+        };
         let has_mode = |mode| {
             refs.iter()
                 .any(|(_, _, sources)| sources.iter().any(|s| s.stream == mode))
@@ -228,6 +254,7 @@ impl Workspace {
                         full.clone()
                     };
                     let new_len = replacement.size()?;
+                    b.check_replacement(id, new_len)?;
                     let state = sizes.entry(prefetch).or_insert(new_len);
                     if *state != new_len {
                         return Err(invalid("ambiguous reference size across banks"));
@@ -288,13 +315,14 @@ impl Workspace {
         report.missing_stream = (prefix || has_package) && !stream;
         report.missing_references = refs.is_empty();
         for (i, o, sources) in refs {
+            let i = *i;
             let input = &mut self.inputs[i];
             let Asset::Bank(b) = &mut input.asset else {
                 unreachable!()
             };
-            let update = || -> Result<()> {
+            let mut update = || -> Result<()> {
                 let mut targets = [None; 2];
-                for source in sources {
+                for source in sources.iter() {
                     if source.stream == 2 {
                         report.missing_stream |= !stream;
                         continue;
@@ -318,6 +346,11 @@ impl Workspace {
                     let (ctx, mut obj, len) = decode(b, o.index)?;
                     let data = obj.sync_sizes(&ctx, len, id, targets)?;
                     b.set_object_bytes(o.index, data)?;
+                    for source in sources.iter_mut() {
+                        if let Some(Some(n)) = targets.get(source.stream as usize) {
+                            source.memory_size = *n;
+                        }
+                    }
                     report.references.push(ObjectRef {
                         file: i,
                         index: o.index,

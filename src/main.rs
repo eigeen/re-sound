@@ -64,8 +64,15 @@ enum Command {
     Replace {
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        #[arg(long, required = true, value_name = "ID[:LANG]=WEM")]
+        #[arg(
+            long,
+            required_unless_present = "manifest",
+            value_name = "ID[:LANG]=WEM"
+        )]
         media: Vec<String>,
+        /// JSON array of {id, language, wem}. Relative WEM paths start at the manifest directory.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -106,6 +113,15 @@ struct Request {
     edits: Vec<Edit>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    id: u32,
+    #[serde(default)]
+    language: u32,
+    wem: PathBuf,
+}
+
 fn main() {
     let json = std::env::args_os().any(|a| a == "--json");
     let args = match Cli::try_parse() {
@@ -122,6 +138,9 @@ fn main() {
                 } else {
                     println!("{}", serde_json::to_string_pretty(&v).unwrap())
                 }
+                if v.get("error").is_some() {
+                    std::process::exit(1)
+                }
             }
         }
     }
@@ -130,7 +149,7 @@ fn failure(code: &str, e: impl std::fmt::Display, machine: bool) -> ! {
     if machine {
         println!("{}", json!({"error":{"code":code,"message":e.to_string()}}))
     } else {
-        eprintln!("re-sound: {e}")
+        eprintln!("{}: {e}", env!("CARGO_PKG_NAME"))
     }
     std::process::exit(1)
 }
@@ -186,16 +205,58 @@ fn run(args: Cli) -> Result<Value> {
             save_new(&out, |w| p.write_index(w))?;
             Ok(json!({"file":out}))
         }
-        Command::Replace { files, media, out } => {
+        Command::Replace {
+            files,
+            media,
+            manifest,
+            out,
+        } => {
             let mut ws = Workspace::open(&files)?;
-            let mut reports = vec![];
-            for arg in media {
+            let mut items: Vec<Replacement> = vec![];
+            if let Some(file) = manifest {
+                items = serde_json::from_reader(open(&file)?)?;
+                let dir = file.parent().unwrap_or(Path::new("."));
+                for item in &mut items {
+                    item.wem = dir.join(&item.wem);
+                }
+            }
+            for arg in &media {
                 let (key, path) = arg.split_once('=').ok_or("expected ID[:LANG]=WEM")?;
                 let (id, language) = key.split_once(':').unwrap_or((key, "0"));
-                reports.push(ws.replace_media(id.parse()?, language.parse()?, Path::new(path))?);
+                items.push(Replacement {
+                    id: id.parse()?,
+                    language: language.parse()?,
+                    wem: path.into(),
+                });
+            }
+            if items.is_empty() {
+                return Err("empty replacement list".into());
+            }
+            let requests: Vec<_> = items
+                .iter()
+                .map(|m| (m.id, m.language, m.wem.as_path()))
+                .collect();
+            let mut reports = vec![];
+            let mut errors = vec![];
+            for (item, result) in items.iter().zip(ws.replace_many(&requests)) {
+                match result {
+                    Ok(report) => reports.push(json!(report)),
+                    Err(e) => {
+                        let message = format!("{}:{}: {e}", item.id, item.language);
+                        reports.push(json!({"error": message}));
+                        errors.push(message);
+                    }
+                }
+            }
+            if errors.len() == items.len() {
+                return Err(errors.join("; ").into());
             }
             let written = ws.save(&out)?;
-            Ok(json!({"reports":reports,"written":written}))
+            let mut result = json!({"reports":reports,"written":written});
+            if !errors.is_empty() {
+                result["error"] = json!({"code":"partial","message":errors.join("; ")});
+            }
+            Ok(result)
         }
         Command::Edit { bank, edits, out } => {
             let mut ws = Workspace::open(&[bank])?;
