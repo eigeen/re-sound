@@ -5,6 +5,7 @@ mod decode;
 pub use decode::{Ctx, DecodeError, Decoder, Endian, Result as DecodeResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Ty {
     U8,
     U16,
@@ -25,6 +26,7 @@ pub enum Ty {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Value {
     /// 原始位。浮点也按位保存，NaN 和 -0.0 写回后不变。
     Bits(u64),
@@ -32,12 +34,14 @@ pub enum Value {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Node {
     pub name: &'static str,
     pub body: Body,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Body {
     Field {
         ty: Ty,
@@ -53,7 +57,9 @@ pub enum Body {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct List {
+    pub descendants: bool,
     /// 同一父节点里记录数量的字段。写回前自动更新。
     pub count: &'static str,
     /// 每一项都是 `Body::Object`。
@@ -159,7 +165,24 @@ impl Node {
         let children = self.children_mut();
         for i in 0..children.len() {
             let (key, value) = match &children[i].body {
-                Body::List(l) => (l.count, l.items.len() as u64),
+                Body::List(l) if !l.count.is_empty() => {
+                    fn total(items: &[Node], name: &str) -> usize {
+                        items.len()
+                            + items
+                                .iter()
+                                .filter_map(|item| item.children().iter().find(|n| n.name == name))
+                                .map(|n| total(n.children(), name))
+                                .sum::<usize>()
+                    }
+                    (
+                        l.count,
+                        if l.descendants {
+                            total(&l.items, children[i].name)
+                        } else {
+                            l.items.len()
+                        } as u64,
+                    )
+                }
                 Body::Sized { size, children } => {
                     let mut out = Vec::new();
                     write_all(children, endian, &mut out)?;
@@ -203,7 +226,7 @@ impl Node {
         }
     }
 
-    fn write(&self, endian: Endian, out: &mut Vec<u8>) -> Result<(), Overflow> {
+    pub(crate) fn write(&self, endian: Endian, out: &mut Vec<u8>) -> Result<(), Overflow> {
         self.visit(&mut |name, ty, value| put(name, ty, value, endian, out))
     }
 }

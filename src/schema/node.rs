@@ -75,7 +75,7 @@ fn metadata_params(d: &mut Decoder) -> Result {
 }
 
 /// AkPropBundle_AkPropValue_unsigned_char___SetInitialParams
-fn prop_bundle(d: &mut Decoder) -> Result {
+pub(super) fn prop_bundle(d: &mut Decoder) -> Result {
     d.node("AkPropBundle<AkPropValue,unsigned char>", |d| {
         let n = d.u8("cProps")?;
         d.columns(
@@ -91,7 +91,7 @@ fn prop_bundle(d: &mut Decoder) -> Result {
 }
 
 /// AkPropBundle_RANGED_MODIFIERS_AkPropValue__unsigned_char___SetInitialParams
-fn ranged_bundle(d: &mut Decoder) -> Result {
+pub(super) fn ranged_bundle(d: &mut Decoder) -> Result {
     d.node("AkPropBundle<RANGED_MODIFIERS<AkPropValue>>", |d| {
         let n = d.u8("cProps")?;
         d.columns(
@@ -110,7 +110,7 @@ fn ranged_bundle(d: &mut Decoder) -> Result {
 }
 
 /// CAkParameterNodeBase__SetPositioningParams
-fn positioning(d: &mut Decoder) -> Result {
+pub(super) fn positioning(d: &mut Decoder) -> Result {
     let v = d.v();
     d.node("PositioningParams", |d| {
         let bits = d.u8(if v <= 122 {
@@ -162,7 +162,7 @@ fn positioning(d: &mut Decoder) -> Result {
 }
 
 /// CAkParameterNodeBase__SetAuxParams
-fn aux_params(d: &mut Decoder) -> Result {
+pub(super) fn aux_params(d: &mut Decoder) -> Result {
     let v = d.v();
     d.node("AuxParams", |d| {
         if d.u8("byBitVector")? >> 3 & 1 == 1 {
@@ -189,7 +189,7 @@ fn adv_settings(d: &mut Decoder) -> Result {
 }
 
 /// 122 及以前为 CAkParameterNodeBase__ReadStateChunk，之后为 CAkStateAware__ReadStateChunk。
-fn state_chunk(d: &mut Decoder) -> Result {
+pub(super) fn state_chunk(d: &mut Decoder) -> Result {
     let v = d.v();
     d.node("StateChunk", |d| {
         let groups = if v <= 122 {
@@ -230,7 +230,7 @@ fn state_chunk(d: &mut Decoder) -> Result {
 }
 
 /// AkPropBundle_float_unsigned_short___SetInitialParams
-fn state_props(d: &mut Decoder) -> Result {
+pub(super) fn state_props(d: &mut Decoder) -> Result {
     d.node("AkPropBundle<float,unsigned short>", |d| {
         let n = d.u16("cProps")?;
         d.columns(
@@ -246,7 +246,7 @@ fn state_props(d: &mut Decoder) -> Result {
 }
 
 /// SetInitialRTPC_CAkParameterNodeBase_
-fn rtpc(d: &mut Decoder) -> Result {
+pub(super) fn rtpc(d: &mut Decoder) -> Result {
     let v = d.v();
     let count = if v <= 141 { "ulNumRTPC" } else { "uNumCurves" };
     d.node("InitialRTPC", |d| {
@@ -263,11 +263,7 @@ fn rtpc(d: &mut Decoder) -> Result {
             d.id("rtpcCurveID")?;
             d.u8("eScaling")?;
             let n = d.u16("ulSize")?;
-            d.list("pRTPCMgr", "ulSize", n, |d| {
-                d.f32("From")?;
-                d.f32("To")?;
-                d.u32("Interp").map(drop)
-            })
+            super::graph(d, "pRTPCMgr", "ulSize", n)
         })
     })
 }

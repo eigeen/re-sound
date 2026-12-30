@@ -30,18 +30,7 @@ pub(super) fn load_source(d: &mut Decoder) -> Result {
     })?;
     let kind = plugin & 0x0F;
     if kind == 2 || v <= 126 && kind == 5 {
-        plugin_params(d, plugin, "uSize", "pParam")?;
+        super::plugin::params(d, plugin, "pParam")?;
     }
     Ok(())
-}
-
-/// parse_plugin_params。样板只保留原始字节，各插件的参数定义由后续批次移植。
-fn plugin_params(d: &mut Decoder, plugin: u64, size: &'static str, name: &'static str) -> Result {
-    if plugin == 0 || plugin == u64::from(u32::MAX) {
-        return Ok(());
-    }
-    match d.u32(size)? {
-        0 => Ok(()),
-        n => d.sized("AkPluginParam", size, n, |d, n| d.bytes(name, n)),
-    }
 }

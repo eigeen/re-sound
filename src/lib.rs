@@ -5,5 +5,6 @@ mod rwext;
 mod utils;
 
 pub mod catalog;
+pub mod props;
 pub mod schema;
 pub mod tree;

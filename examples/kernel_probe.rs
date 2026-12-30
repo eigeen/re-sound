@@ -17,6 +17,16 @@ fn main() {
             stack.extend(std::fs::read_dir(p).unwrap().map(|e| e.unwrap().path()));
             continue;
         }
+        use std::io::Read;
+        let mut tag = [0; 4];
+        if std::fs::File::open(&p)
+            .unwrap()
+            .read_exact(&mut tag)
+            .is_err()
+            || tag != *b"BKHD"
+        {
+            continue;
+        }
         let b = std::fs::read(&p).unwrap();
         if b.get(..4) != Some(b"BKHD") {
             continue;
@@ -36,19 +46,23 @@ fn main() {
                     let (kind, n) = (b[q], u(q + 1) as usize);
                     let body = &b[q + 5..q + 5 + n];
                     q += 5 + n;
-                    if kind != 2 {
-                        continue;
-                    }
+
                     total += 1;
                     let mut o = Object::decode(&ctx, kind, body);
                     if let Some(g) = &o.gap {
                         *gaps
-                            .entry(format!("v{} {} {}", ctx.version, g.field, g.reason))
+                            .entry(format!(
+                                "v{} kind{kind} {} {}",
+                                ctx.version, g.field, g.reason
+                            ))
                             .or_default() += 1;
                     } else {
                         complete += 1
                     }
                     same += usize::from(o.encode(&ctx, n).is_ok_and(|x| x == body));
+                    if kind != 2 {
+                        continue;
+                    }
                     looped += usize::from(o.root.find("NodeInitialParams").is_some_and(|n| {
                         n.children()[0].children()[1]
                             .children()
@@ -82,6 +96,6 @@ fn main() {
         }
     }
     println!(
-        "sounds {total} complete {complete} identical {same} already looped {looped} loop-inserted {inserted} gaps {gaps:?}"
+        "objects {total} complete {complete} identical {same} already looped {looped} loop-inserted {inserted} gaps {gaps:?}"
     );
 }

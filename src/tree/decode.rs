@@ -16,11 +16,28 @@ pub struct Ctx {
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("{field} at {offset:#x}: {reason}")]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[error(
+    "bank v{version} kind {kind} id {id:?} at file {file_offset:#x} object {offset:#x} {path}: {reason}"
+)]
 pub struct DecodeError {
+    pub version: u32,
+    pub kind: u8,
+    pub id: Option<u32>,
+    pub file_offset: u64,
+    pub path: String,
     pub offset: usize,
     pub field: &'static str,
     pub reason: &'static str,
+}
+
+impl DecodeError {
+    fn inside(mut self, name: &str) -> Self {
+        if !name.is_empty() {
+            self.path = format!("{name}/{}", self.path)
+        }
+        self
+    }
 }
 
 /// 读到的每个字段都追加到当前节点。中途失败时，已读到的部分仍保留。
@@ -57,6 +74,11 @@ impl<'a> Decoder<'a> {
     }
     pub fn fail<T>(&self, field: &'static str, reason: &'static str) -> Result<T> {
         Err(DecodeError {
+            version: self.ctx.version,
+            kind: 0,
+            id: None,
+            file_offset: self.pos as u64,
+            path: field.into(),
             offset: self.pos,
             field,
             reason,
@@ -108,17 +130,44 @@ impl<'a> Decoder<'a> {
     pub fn union(&mut self, name: &'static str) -> Result<u64> {
         self.num(name, Ty::Union, 4)
     }
+    pub fn s8(&mut self, name: &'static str) -> Result<u64> {
+        self.num(name, Ty::S8, 1)
+    }
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+    pub fn peek_u32(&self) -> Option<u32> {
+        let b = self.data.get(self.pos..self.pos + 4)?.try_into().ok()?;
+        Some(match self.ctx.endian {
+            Endian::Little => u32::from_le_bytes(b),
+            Endian::Big => u32::from_be_bytes(b),
+        })
+    }
+    pub fn stz(&mut self, name: &'static str) -> Result {
+        match self.data[self.pos..].iter().position(|&b| b == 0) {
+            Some(i) if std::str::from_utf8(&self.data[self.pos..self.pos + i]).is_ok() => {
+                self.bytes(name, i + 1)
+            }
+            Some(_) => self.fail(name, "invalid UTF-8 string"),
+            None => self.fail(name, "unterminated string"),
+        }
+    }
     pub fn var(&mut self, name: &'static str) -> Result<u64> {
         let start = self.pos;
         let mut v = 0u64;
         loop {
-            let b = self.take(name, 1)?[0];
+            let Some(&b) = self.data.get(self.pos) else {
+                self.pos = start;
+                return self.fail(name, "past end of object");
+            };
+            self.pos += 1;
             v = v << 7 | u64::from(b & 0x7F);
             if b & 0x80 == 0 {
                 break;
             }
             // 前导 0x80 或超过 5 字节都不是正常编码，重写会改变字节。
             if v == 0 || self.pos - start >= 5 {
+                self.pos = start;
                 return self.fail(name, "invalid variable-length number");
             }
         }
@@ -148,7 +197,7 @@ impl<'a> Decoder<'a> {
             name,
             body: Body::Object(children),
         });
-        result
+        result.map_err(|e| e.inside(name))
     }
     /// `size` 是刚读到的长度字段名，`n` 是它的值。未知内容用 `bytes` 收尾。
     pub fn sized(
@@ -173,7 +222,7 @@ impl<'a> Decoder<'a> {
         if result.is_ok() && self.pos != end {
             result = self.fail(name, "size mismatch");
         }
-        result
+        result.map_err(|e| e.inside(name))
     }
     /// 每项至少占一字节。数量还没有核对过，不能按它预留内存或空转。
     fn check_count(&self, name: &'static str, n: u64) -> Result {
@@ -191,15 +240,72 @@ impl<'a> Decoder<'a> {
         mut f: impl FnMut(&mut Self) -> Result,
     ) -> Result {
         self.check_count(name, n)?;
-        let (items, result) = self.scope(|d| (0..n).try_for_each(|_| d.node("", &mut f)));
+        let (items, result) = self.scope(|d| {
+            (0..n).try_for_each(|_| {
+                d.node("", &mut f)
+                    .map_err(|e| e.inside(&format!("[{}]", d.nodes.len() - 1)))
+            })
+        });
         self.nodes.push(Node {
             name,
             body: Body::List(List {
                 count,
+                descendants: false,
                 items,
                 columns: vec![],
             }),
         });
+        result.map_err(|e| e.inside(name))
+    }
+    /// A length-delimited list terminated by a schema condition (decision leaves).
+    pub fn until(
+        &mut self,
+        name: &'static str,
+        mut f: impl FnMut(&mut Self) -> Result<bool>,
+    ) -> Result {
+        let (items, result) = self.scope(|d| {
+            loop {
+                let mut more = false;
+                let start = d.pos;
+                d.node("", |d| {
+                    more = f(d)?;
+                    Ok(())
+                })
+                .map_err(|e| e.inside(&format!("[{}]", d.nodes.len() - 1)))?;
+                if !more {
+                    return Ok(());
+                }
+                if d.pos == start {
+                    return d.fail(name, "empty item");
+                }
+            }
+        });
+        self.nodes.push(Node {
+            name,
+            body: Body::List(List {
+                count: "",
+                descendants: false,
+                items,
+                columns: vec![],
+            }),
+        });
+        result.map_err(|e| e.inside(name))
+    }
+    /// The outer count includes descendants. Inner counts remain direct child counts.
+    pub fn recursive_list(
+        &mut self,
+        name: &'static str,
+        count: &'static str,
+        f: impl FnMut(&mut Self) -> Result,
+    ) -> Result {
+        let result = self.list(name, count, 1, f);
+        if let Some(Node {
+            body: Body::List(list),
+            ..
+        }) = self.nodes.last_mut()
+        {
+            list.descendants = true;
+        }
         result
     }
     /// 按列存放的列表：先是每一项的第一列，再是每一项的第二列。
@@ -215,11 +321,11 @@ impl<'a> Decoder<'a> {
         let mut items: Vec<Vec<Node>> = vec![vec![]; n as usize];
         let mut result = Ok(());
         'read: for (_, column) in columns {
-            for item in &mut items {
+            for (idx, item) in items.iter_mut().enumerate() {
                 let (fields, r) = self.scope(|d| column(d));
                 item.extend(fields);
                 if r.is_err() {
-                    result = r;
+                    result = r.map_err(|e| e.inside(&format!("[{idx}]")));
                     break 'read;
                 }
             }
@@ -236,10 +342,11 @@ impl<'a> Decoder<'a> {
             name,
             body: Body::List(List {
                 count,
+                descendants: false,
                 items,
                 columns: widths,
             }),
         });
-        result
+        result.map_err(|e| e.inside(name))
     }
 }
