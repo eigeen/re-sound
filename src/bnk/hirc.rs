@@ -1,4 +1,4 @@
-mod common;
+pub(super) mod common;
 mod music_ran_seq_cntr;
 mod music_segment;
 mod music_track;
@@ -53,7 +53,7 @@ impl HircEntry {
     where
         R: io::Read + io::Seek,
     {
-        Self::from_reader_with_context(reader, entry_type, HircParseContext::default())
+        Self::from_reader_with_context(reader, entry_type, HircParseContext { bank_version: 145 })
     }
 
     pub(crate) fn from_reader_with_context<R>(
@@ -65,12 +65,51 @@ impl HircEntry {
         R: io::Read + io::Seek,
     {
         let length = reader.read_u32::<LE>()?;
+        let size = length
+            .checked_sub(4)
+            .ok_or(BnkError::Invalid("short HIRC object ID"))?;
         let id = reader.read_u32::<LE>()?;
-        let _bank_version = context.bank_version;
+        let bytes = reader.read_vec_u8(size as usize)?;
+        let mut cursor = io::Cursor::new(bytes.as_slice());
+        if let Ok(payload) = Self::decode(&mut cursor, entry_type, length, context)
+            && cursor.position() == size as u64
+        {
+            // A decoder may consume everything yet normalize an unknown flag on write.
+            let mut entry = Self {
+                entry_type,
+                length,
+                id,
+                payload,
+            };
+            let mut encoded = io::Cursor::new(Vec::new());
+            if entry.write_to(&mut encoded).is_ok()
+                && encoded.get_ref().get(9..) == Some(bytes.as_slice())
+            {
+                return Ok(entry);
+            }
+        }
+        Ok(Self {
+            entry_type,
+            length,
+            id,
+            payload: HircEntryPayload::Unknown(HircUnmanagedEntry { data: bytes }),
+        })
+    }
+
+    fn decode<R: io::Read + io::Seek>(
+        reader: &mut R,
+        entry_type: HircEntryType,
+        length: u32,
+        context: HircParseContext,
+    ) -> Result<HircEntryPayload> {
+        if super::layout::Layout::for_version(context.bank_version).is_none() {
+            return Err(BnkError::Invalid("unsupported object layout"));
+        }
         let payload = match entry_type {
             HircEntryType::Settings => {
                 HircEntryPayload::Settings(HircUnmanagedEntry::from_reader(reader, length)?)
             }
+            HircEntryType::Sound if length < 31 => return Err(BnkError::Invalid("short sound")),
             HircEntryType::Sound => HircEntryPayload::Sound(HircSound::read_args(
                 reader,
                 HircSoundBinReadArgs {
@@ -102,7 +141,9 @@ impl HircEntry {
                 let _unk2 = reader.read_u8()?;
 
                 let data = reader.read_vec_u8(
-                    (length as usize) - 13 - (size_of::<u8>() * (parameter_count as usize) * 2),
+                    (length as usize)
+                        .checked_sub(13 + parameter_count as usize * 2)
+                        .ok_or(BnkError::Invalid("short action"))?,
                 )?;
 
                 HircEntryPayload::EventAction(HircEventAction {
@@ -118,10 +159,12 @@ impl HircEntry {
                 })
             }
             HircEntryType::Event => {
-                // if bank_version >= 134 => u8 else u32
-                // assume u8 for now
                 let action_count = reader.read_u8()?;
-                let action_ids = unsafe { reader.read_vec_t_sized(action_count as usize)? };
+                if action_count >= 128 {
+                    return Err(BnkError::Invalid("multi-byte event count"));
+                }
+                let action_ids =
+                    reader.read_vec_fn(action_count as usize, |r| r.read_u32::<LE>())?;
                 HircEntryPayload::Event { action_ids }
             }
             HircEntryType::RandomOrSequenceContainer => {
@@ -176,12 +219,7 @@ impl HircEntry {
             }
         };
 
-        Ok(HircEntry {
-            entry_type,
-            length,
-            id,
-            payload,
-        })
+        Ok(payload)
     }
 
     pub(super) fn write_to<W>(&mut self, writer: &mut W) -> Result<()>
@@ -218,6 +256,9 @@ impl HircEntry {
                 writer.write_all(&hirc_event_action.data)?;
             }
             HircEntryPayload::Event { action_ids } => {
+                if action_ids.len() >= 128 {
+                    return Err(BnkError::Invalid("multi-byte event count"));
+                }
                 writer.write_u8(action_ids.len() as u8)?;
                 for action_id in action_ids {
                     writer.write_u32::<LE>(*action_id)?;
@@ -275,7 +316,9 @@ impl HircEntry {
 
         let end_pos = writer.stream_position()?;
         // write length
-        let length = (end_pos - start_pos) as u32;
+        let length = u32::try_from(end_pos - start_pos)
+            .map_err(|_| BnkError::Invalid("HIRC object too large"))?;
+        self.length = length;
         writer.seek(io::SeekFrom::Start(start_pos - 4))?;
         writer.write_u32::<LE>(length)?;
         writer.seek(io::SeekFrom::Start(end_pos))?;
@@ -570,6 +613,12 @@ mod tests {
         ];
         let mut reader = io::Cursor::new(data);
         let hirc_entry = HircEntry::from_reader(&mut reader, HircEntryType::EventAction).unwrap();
-        eprintln!("{:#?}", hirc_entry);
+        assert!(matches!(
+            hirc_entry.payload,
+            HircEntryPayload::EventAction(HircEventAction {
+                action_type: HircEventActionType::SetGameParameter,
+                ..
+            })
+        ));
     }
 }

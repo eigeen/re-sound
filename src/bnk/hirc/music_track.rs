@@ -1,6 +1,7 @@
 use std::io::{Read, Seek, Write};
 
 use binrw::{BinRead, BinWrite, binrw};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::bnk::BnkError;

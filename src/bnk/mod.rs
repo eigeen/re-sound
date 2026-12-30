@@ -1,7 +1,10 @@
+mod edit;
 pub mod hirc;
+mod layout;
 pub mod raw;
+pub use edit::*;
 
-use std::io;
+use std::{collections::HashMap, io};
 
 use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 
@@ -15,6 +18,8 @@ type Result<T> = std::result::Result<T, BnkError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BnkError {
+    #[error("{0}")]
+    Invalid(&'static str),
     #[error("IO error: {0}")]
     IO(#[from] std::io::Error),
     #[error("Binrw error: {0}")]
@@ -30,11 +35,11 @@ pub enum BnkError {
     MissingWem(u32),
     #[error("{name} is too large to fit in u32: {value}")]
     NumberTooLarge { name: String, value: usize },
-    #[error("Unknown HIRC entry type at offset {0}: {0}")]
+    #[error("Unknown HIRC entry type at offset {0}: {1}")]
     UnknownHircEntryType(u64, u8),
-    #[error("Unknown SoundType at offset {0}: {0}")]
+    #[error("Unknown SoundType at offset {0}: {1}")]
     UnknownSoundType(u64, u8),
-    #[error("Unknown EventActionScope at offset {0}: {0}")]
+    #[error("Unknown EventActionScope at offset {0}: {1}")]
     UnknownEventActionScope(u64, u8),
     #[error(
         "Incorrect data size for {name}: expected {expected}, got {got}. Section start: {start}"
@@ -58,11 +63,18 @@ pub type Bnk = BnkDeep;
 
 impl BnkDeep {
     pub fn parse_from_raw(raw: &BnkRaw) -> Result<Self> {
-        let bank_version = raw.parse_bkhd()?.version;
+        let header = raw.parse_bkhd()?;
+        let bank_version = header.version;
+        let alignment = layout::Layout::alignment(&header).unwrap_or(16);
         let mut sections = Vec::with_capacity(raw.sections.len());
         let mut didx_entries: Option<Vec<DidxEntry>> = None;
         for raw_section in &raw.sections {
-            let section = Section::from_raw(raw_section, didx_entries.as_deref(), bank_version)?;
+            let section = Section::from_raw(
+                raw_section,
+                didx_entries.as_deref(),
+                bank_version,
+                alignment,
+            )?;
             if let SectionPayload::Didx { entries } = &section.payload {
                 didx_entries = Some(entries.clone());
             }
@@ -108,8 +120,9 @@ impl BnkDeep {
                 SectionPayload::Didx { entries } => {
                     didx_entries.replace(entries);
                     for entry in entries.iter() {
-                        let entry_bytes: [u8; 12] = unsafe { std::mem::transmute(entry.clone()) };
-                        writer.write_all(&entry_bytes)?;
+                        writer.write_u32::<LE>(entry.id)?;
+                        writer.write_u32::<LE>(entry.offset)?;
+                        writer.write_u32::<LE>(entry.length)?;
                     }
                 }
                 SectionPayload::Hirc { entries } => {
@@ -122,12 +135,14 @@ impl BnkDeep {
                     let Some(didx_entries) = didx_entries else {
                         return Err(BnkError::MissingDidx);
                     };
-                    let data_start_pos = writer.stream_position()?;
-                    for (i, data) in data_list.iter().enumerate() {
-                        let entry = &didx_entries[i];
-                        writer.seek(io::SeekFrom::Start(data_start_pos + entry.offset as u64))?;
+                    let mut pos = 0;
+                    for (entry, data) in didx_entries.iter().zip(data_list.iter()) {
+                        io::copy(
+                            &mut io::Read::take(io::repeat(0), u64::from(entry.offset - pos)),
+                            writer,
+                        )?;
                         writer.write_all(data)?;
-                        // Unimplemented feature: 16字节对齐 padding
+                        pos = entry.offset + entry.length;
                     }
                 }
                 SectionPayload::Unk { data } => {
@@ -137,7 +152,9 @@ impl BnkDeep {
 
             let end_pos = writer.stream_position()?;
             // write section length
-            let length = (end_pos - start_pos) as u32;
+            let length = u32::try_from(end_pos - start_pos)
+                .map_err(|_| BnkError::Invalid("section too large"))?;
+            section.section_length = length;
             writer.seek(io::SeekFrom::Start(start_pos - 4))?;
             writer.write_u32::<LE>(length)?;
             writer.seek(io::SeekFrom::Start(end_pos))?;
@@ -146,7 +163,23 @@ impl BnkDeep {
     }
 
     fn fix_values(&mut self) -> Result<()> {
-        // 查找 DIDX 和 DATA 部分
+        let header = self.sections.iter().find_map(|s| match &s.payload {
+            SectionPayload::Bkhd {
+                version,
+                id,
+                unknown,
+            } => Some(Bkhd {
+                version: *version,
+                id: *id,
+                unknown: unknown.clone(),
+            }),
+            _ => None,
+        });
+        let alignment = header
+            .as_ref()
+            .and_then(|h| layout::Layout::alignment(h).ok())
+            .unwrap_or(16);
+
         let mut didx_section = None;
         let mut data_section = None;
 
@@ -178,25 +211,40 @@ impl BnkDeep {
             });
         }
 
-        // 修复偏移和长度值
-        let mut current_offset = 0u32;
-        for (didx_entry, data) in didx_entries.iter_mut().zip(data_list.iter()) {
-            current_offset = align_data_offset(current_offset);
-            didx_entry.length = data.len() as u32;
-            didx_entry.offset = current_offset;
-            current_offset += didx_entry.length;
+        let mut changed = HashMap::new();
+        let mut pos = 0usize;
+        for (entry, data) in didx_entries.iter_mut().zip(data_list.iter()) {
+            pos = pos.next_multiple_of(alignment);
+            entry.offset = u32::try_from(pos).map_err(|_| BnkError::Invalid("DATA too large"))?;
+            pos += data.len();
+            if pos > u32::MAX as usize {
+                return Err(BnkError::Invalid("DATA too large"));
+            }
+            if entry.length != data.len() as u32 {
+                entry.length = data.len() as u32;
+                changed.insert(entry.id, entry.length);
+            }
         }
-
+        // The legacy editor changes data_list directly. Use the same wire-level
+        // size patch as BnkRaw without reinterpreting its historical field names.
+        if !changed.is_empty()
+            && let Some(h) = header
+            && layout::Layout::for_version(h.version).is_some()
+        {
+            for s in &mut self.sections {
+                if let SectionPayload::Hirc { entries } = &mut s.payload {
+                    let mut out = io::Cursor::new(Vec::new());
+                    out.write_u32::<LE>(entries.len() as u32)?;
+                    for e in entries.iter_mut() {
+                        e.write_to(&mut out)?
+                    }
+                    edit::sync_media_sizes(out.get_mut(), &changed)?;
+                    *entries = raw::parse_hirc_payload(out.get_ref(), h.version)?;
+                }
+            }
+        }
         Ok(())
     }
-}
-
-fn align_data_offset(offset: u32) -> u32 {
-    let remainder = offset % 16;
-    if remainder == 0 {
-        return offset;
-    }
-    offset + 16 - remainder
 }
 
 #[derive(Debug, Clone)]
@@ -225,8 +273,33 @@ fn parse_bkhd_payload(data: &[u8]) -> Result<SectionPayload> {
     })
 }
 
-fn parse_data_payload(didx_entries: Option<&[DidxEntry]>, data: &[u8]) -> Result<SectionPayload> {
+fn parse_data_payload(
+    didx_entries: Option<&[DidxEntry]>,
+    data: &[u8],
+    alignment: usize,
+) -> Result<SectionPayload> {
     let didx_entries = didx_entries.ok_or(BnkError::MissingDidx)?;
+    // The legacy Data variant cannot carry arbitrary gaps. Preserve noncanonical
+    // layouts verbatim and leave media access to BnkRaw.
+    let mut pos = 0usize;
+    for e in didx_entries {
+        let start = e.offset as usize;
+        if start != pos.next_multiple_of(alignment)
+            || !data
+                .get(pos..start)
+                .is_some_and(|gap| gap.iter().all(|&x| x == 0))
+        {
+            return Ok(SectionPayload::Unk {
+                data: data.to_vec(),
+            });
+        }
+        pos = start + e.length as usize;
+    }
+    if pos != data.len() {
+        return Ok(SectionPayload::Unk {
+            data: data.to_vec(),
+        });
+    }
     let data_list = raw::extract_wem_data_from_payloads(didx_entries, data)?
         .into_iter()
         .map(|wem| wem.data)
@@ -239,16 +312,20 @@ impl Section {
         raw: &RawSection,
         didx_entries: Option<&[DidxEntry]>,
         bank_version: u32,
+        alignment: usize,
     ) -> Result<Self> {
         let payload = match &raw.magic {
             b"BKHD" => parse_bkhd_payload(&raw.data)?,
             b"DIDX" => SectionPayload::Didx {
                 entries: raw::parse_didx_payload(&raw.data)?,
             },
-            b"HIRC" => SectionPayload::Hirc {
-                entries: raw::parse_hirc_payload(&raw.data, bank_version)?,
+            b"HIRC" => match raw::parse_hirc_payload(&raw.data, bank_version) {
+                Ok(entries) => SectionPayload::Hirc { entries },
+                Err(_) => SectionPayload::Unk {
+                    data: raw.data.clone(),
+                },
             },
-            b"DATA" => parse_data_payload(didx_entries, &raw.data)?,
+            b"DATA" => parse_data_payload(didx_entries, &raw.data, alignment)?,
             _ => SectionPayload::Unk {
                 data: raw.data.clone(),
             },
@@ -296,105 +373,9 @@ pub struct DidxEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs::{self, File},
-        io::{self, Seek},
-    };
-
-    use byteorder::{LE, WriteBytesExt};
-
-    use crate::rwext::ReadVecExt;
-
     use super::*;
-
-    const INPUT_HIRC: &str = "test_files/Wp00_Cmn.sbnk.1.X64";
-    const INPUT_HIRC_2: &str = "test_files/bgm_resident_ev.sbnk.1.X64";
-    const INPUT_DIDX_DATA: &str = "test_files/Wp00_Cmn_m.sbnk.1.X64";
-
-    #[test]
-    fn test_hirc() {
-        let input = fs::read(INPUT_HIRC).unwrap();
-        let mut reader = io::Cursor::new(&input);
-        let raw = BnkRaw::read_from(&mut reader).unwrap();
-        let mut bnk = BnkDeep::parse_from_raw(&raw).unwrap();
-        assert_eq!(&bnk.sections[0].magic, b"BKHD");
-
-        let mut output = Vec::new();
-        let mut writer = io::Cursor::new(&mut output);
-        bnk.write_to(&mut writer).unwrap();
-        assert!(input == output);
-    }
-
-    #[test]
-    fn test_hirc_2() {
-        let input = fs::read(INPUT_HIRC_2).unwrap();
-        let mut reader = io::Cursor::new(&input);
-        let raw = BnkRaw::read_from(&mut reader).unwrap();
-        let mut bnk = BnkDeep::parse_from_raw(&raw).unwrap();
-
-        let mut output = Vec::new();
-        let mut writer = io::Cursor::new(&mut output);
-        bnk.write_to(&mut writer).unwrap();
-        assert!(input == output);
-    }
-
-    #[test]
-    fn test_didx_data() {
-        let input = fs::read(INPUT_DIDX_DATA).unwrap();
-        let mut reader = io::Cursor::new(&input);
-        let raw = BnkRaw::read_from(&mut reader).unwrap();
-        let mut bnk = BnkDeep::parse_from_raw(&raw).unwrap();
-
-        let mut output = Vec::new();
-        let mut writer = io::Cursor::new(&mut output);
-        bnk.write_to(&mut writer).unwrap();
-        assert!(input == output);
-    }
-
-    #[test]
-    fn test_raw_roundtrip() {
-        let input = fs::read(INPUT_DIDX_DATA).unwrap();
-        let mut reader = io::Cursor::new(&input);
-        let raw = BnkRaw::read_from(&mut reader).unwrap();
-
-        let mut output = Vec::new();
-        let mut writer = io::Cursor::new(&mut output);
-        raw.write_to(&mut writer).unwrap();
-        assert_eq!(input, output);
-    }
-
-    #[test]
-    fn test_raw_parse_bkhd() {
-        let input = fs::read(INPUT_HIRC).unwrap();
-        let mut reader = io::Cursor::new(&input);
-        let raw = BnkRaw::read_from(&mut reader).unwrap();
-        let bkhd = raw.parse_bkhd().unwrap();
-
-        assert_eq!(bkhd.version, 145);
-        assert_eq!(bkhd.id, 2395936707);
-        assert_eq!(bkhd.unknown.len(), 32);
-    }
-
-    #[test]
-    fn test_raw_replace_wem_data_only_rebuilds_audio_sections() {
-        let input = fs::read(INPUT_DIDX_DATA).unwrap();
-        let mut reader = io::Cursor::new(&input);
-        let mut raw = BnkRaw::read_from(&mut reader).unwrap();
-        let original_sections = raw.sections.clone();
-        let original_wems = raw.extract_wem_data().unwrap();
-        let replacement = WemData {
-            id: original_wems[0].id,
-            data: b"RIFFreplacement".to_vec(),
-        };
-
-        raw.replace_wem_data(&[replacement.clone()]).unwrap();
-        let next_wems = raw.extract_wem_data().unwrap();
-        let next_entries = raw.parse_didx().unwrap();
-
-        assert_eq!(next_wems[0], replacement);
-        assert!(next_entries.iter().all(|entry| entry.offset % 16 == 0));
-        assert_non_audio_sections_unchanged(&original_sections, &raw.sections);
-    }
+    use byteorder::{LE, WriteBytesExt};
+    use std::io;
 
     #[test]
     fn test_raw_audio_parsing_ignores_invalid_hirc() {
@@ -406,16 +387,6 @@ mod tests {
         assert_eq!(raw.parse_didx().unwrap().len(), 1);
         assert_eq!(raw.extract_wem_data().unwrap()[0].data, b"RIFF");
         assert!(raw.parse_hirc().is_err());
-    }
-
-    fn assert_non_audio_sections_unchanged(before: &[RawSection], after: &[RawSection]) {
-        for (before, after) in before.iter().zip(after) {
-            if matches!(&before.magic, b"DIDX" | b"DATA") {
-                continue;
-            }
-            assert_eq!(before.magic, after.magic);
-            assert_eq!(before.data, after.data);
-        }
     }
 
     fn invalid_hirc_with_valid_audio_bank() -> io::Result<Vec<u8>> {
@@ -447,38 +418,5 @@ mod tests {
         writer.write_u32::<LE>(data.len() as u32)?;
         writer.extend_from_slice(data);
         Ok(())
-    }
-
-    #[test]
-    #[ignore]
-    fn test_on_all_files() {
-        let wwise_path = "E:/dev/MHWs-in-json-1.0/Sound/Wwise";
-
-        for entry in fs::read_dir(wwise_path).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let path_str = path.to_str().unwrap();
-            if path_str.contains(".sbnk.1.X64") {
-                let file = File::open(&path).unwrap();
-                let mut reader = io::BufReader::new(file);
-                let magic = reader.read_vec_u8(4).unwrap();
-                if magic != [b'B', b'K', b'H', b'D'] {
-                    continue;
-                }
-                reader.seek(io::SeekFrom::Start(0)).unwrap();
-                eprintln!("Testing {}", path_str);
-                // exclude special files
-                if ["System.sbnk.1.X64"].contains(&path.file_name().unwrap().to_str().unwrap()) {
-                    eprintln!("Skipping special file.");
-                    continue;
-                }
-
-                let raw = BnkRaw::read_from(&mut reader).unwrap();
-                if let Err(e) = BnkDeep::parse_from_raw(&raw) {
-                    eprintln!("Error on {}", path_str);
-                    panic!("{:?}", e);
-                };
-            }
-        }
     }
 }

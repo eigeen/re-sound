@@ -1,1 +1,7 @@
 /target
+/test_files/
+*.bnk
+*.pck
+*.wem
+*.sbnk.*
+*.spck.*

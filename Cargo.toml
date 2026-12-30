@@ -10,5 +10,13 @@ thiserror = "2.0"
 binrw = "0.15"
 serde = { version = "1", features = ["derive"], optional = true }
 
+serde_json = { version = "1", optional = true }
+
+[[bin]]
+name = "re-sound"
+path = "src/main.rs"
+required-features = ["serde"]
+
 [features]
+serde = ["dep:serde", "dep:serde_json"]
 default = ["serde"]

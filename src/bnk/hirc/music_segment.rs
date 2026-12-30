@@ -1,6 +1,7 @@
 use std::io::{Read, Seek, Write};
 
 use binrw::{BinRead, BinWrite, binrw};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::{bnk::BnkError, rwext::BinrwNullString};
@@ -109,4 +110,10 @@ pub struct AkMusicMarkerWwise {
     id: u32,
     position: f64,
     marker_name: BinrwNullString,
+}
+
+impl MusicNodeParams {
+    pub(crate) fn child_ids(&self) -> &[u32] {
+        &self.children.children
+    }
 }

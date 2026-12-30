@@ -1,6 +1,7 @@
 use std::io::{Read, Seek, Write};
 
 use binrw::{BinRead, BinWrite, binrw};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::bnk::BnkError;
@@ -85,20 +86,21 @@ impl BinRead for MusicRanSeqCntrInitialValues {
         let music_trans_node_params = MusicTransNodeParams::read_args(reader, args)?;
         let num_play_list_items = u32::read_le(reader)?;
 
-        let mut play_list_items = Vec::with_capacity(1);
-        loop {
-            let play_list_item = AkMusicRanSeqPlaylistItem::read_args(reader, args)?;
+        let mut play_list_items = Vec::new();
+        let mut remaining = num_play_list_items;
+        while remaining > 0 {
+            let play_list_item = AkMusicRanSeqPlaylistItem::read_le(reader)?;
             let num = get_num_recursive(&play_list_item);
             play_list_items.push(play_list_item);
 
-            match num.cmp(&num_play_list_items) {
+            match num.cmp(&remaining) {
                 // num < num_play_list_items, keep reading
-                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Less => remaining -= num,
                 std::cmp::Ordering::Equal => break,
                 std::cmp::Ordering::Greater => {
                     return Err(binrw::Error::AssertFail {
                         pos: reader.stream_position()?,
-                        message: " num_play_list_items is larger than expected".to_string(),
+                        message: "playlist exceeds declared item count".to_string(),
                     });
                 }
             }
@@ -128,8 +130,8 @@ impl BinWrite for MusicRanSeqCntrInitialValues {
     }
 }
 
-#[binrw]
-#[brw(little)]
+#[derive(BinWrite)]
+#[bw(little)]
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct AkMusicRanSeqPlaylistItem {
@@ -144,8 +146,48 @@ pub struct AkMusicRanSeqPlaylistItem {
     avoid_repeat_count: u16,
     is_using_weight: u8,
     is_shuffle: u8,
-    #[br(count = num_children)]
     play_list: Vec<AkMusicRanSeqPlaylistItem>,
+}
+
+impl BinRead for AkMusicRanSeqPlaylistItem {
+    type Args<'a> = ();
+    fn read_options<R: Read + Seek>(
+        reader: &mut R,
+        _: binrw::Endian,
+        _: (),
+    ) -> binrw::BinResult<Self> {
+        Self::read_subtree(reader, 0)
+    }
+}
+
+impl AkMusicRanSeqPlaylistItem {
+    // Keep BinRead's public Args = () and bound recursion on corrupt input.
+    fn read_subtree<R: Read + Seek>(r: &mut R, depth: u8) -> binrw::BinResult<Self> {
+        if depth >= 32 {
+            return Err(binrw::Error::AssertFail {
+                pos: r.stream_position()?,
+                message: "playlist nesting limit".into(),
+            });
+        }
+        let mut item = Self {
+            segment_id: u32::read_le(r)?,
+            play_list_item_id: i32::read_le(r)?,
+            num_children: u32::read_le(r)?,
+            rs_type: u32::read_le(r)?,
+            r#loop: i16::read_le(r)?,
+            loop_min: i16::read_le(r)?,
+            loop_max: i16::read_le(r)?,
+            weight: u32::read_le(r)?,
+            avoid_repeat_count: u16::read_le(r)?,
+            is_using_weight: u8::read_le(r)?,
+            is_shuffle: u8::read_le(r)?,
+            play_list: Vec::new(),
+        };
+        for _ in 0..item.num_children {
+            item.play_list.push(Self::read_subtree(r, depth + 1)?);
+        }
+        Ok(item)
+    }
 }
 
 #[binrw]

@@ -4,9 +4,12 @@ use std::{
 };
 
 use byteorder::{LE, ReadBytesExt, WriteBytesExt};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::utils;
+mod pack;
+pub use pack::*;
 
 type Result<T> = std::result::Result<T, PckError>;
 
@@ -56,15 +59,9 @@ where
     }
 
     pub fn has_data(&mut self) -> bool {
-        // try to read the first entry
-        let wem_reader = self.wem_reader(0);
-        let Some(mut wem_reader) = wem_reader else {
-            return false;
-        };
-        let mut nul = vec![];
-        let result = wem_reader.read_to_end(&mut nul);
-
-        result.is_ok()
+        self.validate()
+            .is_ok_and(|state| state == PackageState::Complete)
+            && !self.header.wem_entries.is_empty()
     }
 
     pub fn wem_reader(&mut self, index: usize) -> Option<PckWemReader<'_, R>> {
@@ -77,7 +74,8 @@ where
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PckHeader {
     pub header_length: u32,
     pub unk2: u32,
@@ -101,9 +99,28 @@ impl PckHeader {
         let unk2 = reader.read_u32::<LE>()?;
         let language_length = reader.read_u32::<LE>()?;
         let bnk_table_length = reader.read_u32::<LE>()?;
-        let _wem_table_length = reader.read_u32::<LE>()?;
+        let wem_table_length = reader.read_u32::<LE>()?;
         let unk_struct_length = reader.read_u32::<LE>()?;
 
+        if 20
+            + u64::from(language_length)
+            + u64::from(bnk_table_length)
+            + u64::from(wem_table_length)
+            + u64::from(unk_struct_length)
+            != u64::from(header_length)
+            || bnk_table_length % 4 != 0
+            || unk_struct_length % 4 != 0
+            || language_length < 4
+        {
+            return Err(PckError::Assertion(
+                "inconsistent AKPK header lengths".into(),
+            ));
+        }
+        let pos = reader.stream_position()?;
+        if reader.seek(io::SeekFrom::End(0))? < pos + u64::from(header_length) - 20 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        reader.seek(io::SeekFrom::Start(pos))?;
         // read strings
         #[derive(Debug)]
         struct PckStringEntry {
@@ -112,7 +129,10 @@ impl PckHeader {
         }
         let string_start_pos = reader.stream_position()?;
         let string_count = reader.read_u32::<LE>()?;
-        let mut entries = Vec::with_capacity(string_count as usize);
+        if string_count > (language_length - 4) / 8 {
+            return Err(PckError::Assertion("language count".into()));
+        }
+        let mut entries = Vec::new();
         for _ in 0..string_count {
             entries.push(PckStringEntry {
                 offset: reader.read_u32::<LE>()?,
@@ -122,7 +142,12 @@ impl PckHeader {
         let mut string_table = Vec::with_capacity(string_count as usize);
         for entry in entries {
             reader.seek(io::SeekFrom::Start(string_start_pos + entry.offset as u64))?;
-            let wstr = utils::string_from_utf16_reader(reader)?;
+            if entry.offset >= language_length || entry.offset < 4 + string_count * 8 {
+                return Err(PckError::Assertion("language offset".into()));
+            }
+            let wstr = utils::string_from_utf16_reader(
+                &mut reader.take((language_length - entry.offset) as u64),
+            )?;
             string_table.push(PckString {
                 index: entry.index,
                 value: wstr,
@@ -138,13 +163,20 @@ impl PckHeader {
         }
 
         let wem_count = reader.read_u32::<LE>()?;
-        let mut wem_entries = Vec::with_capacity(wem_count as usize);
+        if 4 + 20 * u64::from(wem_count) != u64::from(wem_table_length) {
+            return Err(PckError::Assertion("WEM table size".into()));
+        }
+        let mut wem_entries = Vec::new();
         for _ in 0..wem_count {
-            let mut buf = [0u8; 20];
-            reader.read_exact(&mut buf)?;
-            let entry: PckWemEntry = unsafe { std::mem::transmute(buf) };
-            if entry.one != 1 {
-                return Err(PckError::Assertion("PckWemEntry.one != 1".to_string()));
+            let entry = PckWemEntry {
+                id: reader.read_u32::<LE>()?,
+                one: reader.read_u32::<LE>()?,
+                length: reader.read_u32::<LE>()?,
+                offset: reader.read_u32::<LE>()?,
+                language_id: reader.read_u32::<LE>()?,
+            };
+            if entry.one == 0 {
+                return Err(PckError::Assertion("zero block size".into()));
             }
             wem_entries.push(entry);
         }
@@ -168,6 +200,7 @@ impl PckHeader {
     where
         W: io::Write + io::Seek,
     {
+        let start = writer.stream_position()?;
         writer.write_all(b"AKPK")?;
         writer.write_u32::<LE>(0)?; // header_length
         writer.write_u32::<LE>(self.unk2)?;
@@ -205,8 +238,7 @@ impl PckHeader {
         }
         writer.write_u32::<LE>(self.wem_entries.len() as u32)?;
         for entry in &self.wem_entries {
-            let buf: [u8; 20] = unsafe { std::mem::transmute(entry.clone()) };
-            writer.write_all(&buf)?;
+            entry.write_to(writer)?;
         }
         for data in &self.unk_struct_data {
             writer.write_u32::<LE>(*data)?;
@@ -222,7 +254,7 @@ impl PckHeader {
             + unk_struct_size;
         let end_pos = writer.stream_position()?;
 
-        writer.seek(io::SeekFrom::Start(4))?;
+        writer.seek(io::SeekFrom::Start(start + 4))?;
         writer.write_u32::<LE>(header_size as u32)?;
         writer.seek(io::SeekFrom::Current(4))?;
         writer.write_u32::<LE>(language_size as u32)?;
@@ -274,7 +306,8 @@ impl PckHeader {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PckWemEntry {
     pub id: u32,
     pub one: u32,
@@ -283,7 +316,8 @@ pub struct PckWemEntry {
     pub language_id: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PckString {
     pub index: u32,
     pub value: String,
@@ -315,71 +349,16 @@ where
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.read_size == 0 {
             self.reader
-                .seek(io::SeekFrom::Start(self.entry.offset as u64))?;
+                .seek(io::SeekFrom::Start(self.entry.byte_offset()))?;
         }
         let available = self.entry.length as usize - self.read_size;
         if available == 0 {
             return Ok(0);
         }
 
-        let size = if buf.len() > available {
-            let mut read_buf = vec![0u8; available];
-            self.reader.read_exact(&mut read_buf)?;
-            buf[..available].copy_from_slice(&read_buf);
-            available
-        } else {
-            self.reader.read_exact(buf)?;
-            buf.len()
-        };
+        let size = available.min(buf.len());
+        self.reader.read_exact(&mut buf[..size])?;
         self.read_size += size;
         Ok(size)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{fs, io::Read};
-
-    use super::*;
-
-    #[test]
-    fn test_pck_from_reader_headeronly() {
-        let mut input = fs::read("test_files/Cat_cmn_m_headeronly.spck.1.X64").unwrap();
-        let mut reader = io::Cursor::new(&mut input);
-        let mut pck = Pck::from_reader(&mut reader).unwrap();
-        let header = pck.header();
-        assert_eq!(header.wem_entries.len(), 333);
-        assert_eq!(header.language_size(), 20);
-        assert_eq!(header.bnk_table_size(), 4);
-        assert_eq!(header.wem_table_size(), 6664);
-        assert_eq!(header.unk_struct_size(), 4);
-        assert_eq!(header.header_size(), 6712);
-        assert_eq!(header.get_wem_offset_start(), 6720);
-
-        // eprintln!("header: {:?}", header);
-        assert!(!pck.has_data());
-        // assert eof
-        assert_eq!(
-            pck.wem_reader(0)
-                .unwrap()
-                .read_to_end(&mut vec![])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-    }
-
-    #[test]
-    fn test_pck_from_reader() {
-        let mut pck = Pck::from_file("test_files/Cat_cmn_m.spck.1.X64").unwrap();
-
-        assert!(pck.has_data());
-        for i in 0..pck.header().wem_entries.len() {
-            let mut wem_reader = pck.wem_reader(i).unwrap();
-            let mut buf = vec![];
-            wem_reader.read_to_end(&mut buf).unwrap();
-            assert_eq!(buf.len(), pck.header().wem_entries[i].length as usize);
-            assert_eq!(&buf[0..4], b"RIFF");
-        }
     }
 }

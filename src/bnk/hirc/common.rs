@@ -1,5 +1,6 @@
 use crate::rwext::ReadVecExt;
 use binrw::{BinRead, BinWrite, binrw};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 #[binrw]
@@ -61,6 +62,7 @@ pub struct PositioningParams {
     bits_positioning: u8,
 
     bits_3d: u8,
+    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
     is_dynamic: u8,
 
     e_path_mode: AkPathMode,
@@ -134,7 +136,7 @@ impl BinWrite for PositioningParams {
         args: Self::Args<'_>,
     ) -> binrw::BinResult<()> {
         self.bits_positioning.write_options(writer, endian, ())?;
-        if self.bits_positioning & 0x1 != 0 {
+        if self.bits_positioning & 3 == 3 {
             self.bits_3d.write_options(writer, endian, ())?;
         }
 
