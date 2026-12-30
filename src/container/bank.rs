@@ -440,7 +440,7 @@ impl<R: Read + Seek> Bank<R> {
                     let mut b = self.section(b"BKHD")?;
                     let base = match h.version {
                         ..=76 => 16,
-                        ..=141 => 20,
+                        77..=141 => 20,
                         _ => 40,
                     };
                     if b.get(base..)

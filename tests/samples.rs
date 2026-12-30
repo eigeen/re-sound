@@ -1,7 +1,8 @@
 //! Optional real-file checks. No extracted material is committed.
 use re_sound::{
     container::{Bank, Package},
-    schema::Object,
+    edit::{Edit, Number},
+    schema::{Object, Section},
     tree::Ctx,
 };
 use std::{
@@ -50,6 +51,14 @@ fn check(path: &Path) -> io::Result<usize> {
                 endian: h.endian,
                 feedback: h.feedback,
             };
+            for tag in [*b"STMG", *b"ENVS", *b"STID", *b"PLAT", *b"INIT"] {
+                if b.has(&tag) {
+                    let raw = b.section(&tag)?;
+                    let mut section = Section::decode(&ctx, tag, &raw)
+                        .unwrap_or_else(|err| panic!("{} {tag:?}: {err}", path.display()));
+                    assert!(section.encode(&ctx).unwrap() == raw);
+                }
+            }
             let objects = b.objects()?.to_vec();
             for o in &objects {
                 let data = b.object_bytes(o.index)?;
@@ -60,6 +69,22 @@ fn check(path: &Path) -> io::Result<usize> {
                     assert_eq!(analysis.arguments.len(), analysis.tree_depth as usize);
                 }
                 assert!(obj.encode(&ctx, data.len()).unwrap() == data);
+                if obj.kind == 2 && obj.property(&ctx, "Loop").is_none() {
+                    let inserted = obj.apply(&ctx, data.len(), &[Edit::SetLoop { count: 2 }])?;
+                    let mut edited = Object::decode(&ctx, 2, &inserted);
+                    assert!(matches!(
+                        edited.property(&ctx, "Loop"),
+                        Some(Number::Integer(2))
+                    ));
+                    let restored = edited.apply(
+                        &ctx,
+                        inserted.len(),
+                        &[Edit::RemoveProp {
+                            prop: "Loop".into(),
+                        }],
+                    )?;
+                    assert!(restored == data);
+                }
             }
             if h.version < 173
                 && let Some(m) = b.media()?.first()

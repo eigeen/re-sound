@@ -1,344 +1,386 @@
+use clap::{Parser, Subcommand};
 use re_sound::{
-    bnk::{BnkRaw, Edit, WemData},
-    catalog::Catalog,
-    pck::{Media, Pck, PckEdit},
+    container::{Bank, Package, Table, save_new},
+    edit::Edit,
+    wem,
+    workspace::{Asset, ObjectRef, Publication, Workspace, decode},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
-    error::Error,
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Seek, Write},
+    io::{self, BufReader, Write},
     path::{Path, PathBuf},
 };
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[derive(Parser)]
+#[command(about = "Read and edit Wwise banks, packages and WEM headers")]
+struct Cli {
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    Info {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    Media {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        id: Option<u32>,
+    },
+    Events {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        id: Option<u32>,
+        #[arg(long)]
+        media: Option<u32>,
+    },
+    Objects {
+        bank: PathBuf,
+        #[arg(long)]
+        kind: Option<u8>,
+    },
+    Object {
+        bank: PathBuf,
+        id: u32,
+        #[arg(long)]
+        trace: bool,
+        #[arg(long)]
+        index: Option<usize>,
+    },
+    Extract {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        id: Option<u32>,
+    },
+    Replace {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, required = true, value_name = "ID[:LANG]=WEM")]
+        media: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Edit {
+        bank: PathBuf,
+        #[arg(long)]
+        edits: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Index {
+        pck: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    #[command(subcommand)]
+    Wem(Wem),
+}
+#[derive(Subcommand)]
+enum Wem {
+    Info {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    Fix {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long = "loop", value_name = "START:END")]
+        points: Option<String>,
+    },
+}
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const HELP: &str = "re-sound [--json] info|list|verify INPUT
-re-sound [--json] events BANK [BANK_OR_PCK ...]
-re-sound index PACKAGE OUTPUT
-re-sound export INPUT NEW_DIR
-re-sound replace|add INPUT OUTPUT ID[:LANG] FILE.wem
-re-sound prefetch BANK OUTPUT ID FILE.wem PREFIX_BYTES
-re-sound remove INPUT OUTPUT ID[:LANG]
-re-sound pack TEMPLATE OUTPUT DIR
-re-sound edit BANK OUTPUT OBJECT_ID volume|loops|duration VALUE
-re-sound edit BANK OUTPUT OBJECT_ID cues ENTRY_MS EXIT_MS
-re-sound edit BANK OUTPUT OBJECT_ID source OLD_ID NEW_ID MEMORY_BYTES
-Pack replaces the entire WEM table using ID.wem or ID_LANG.wem. Outputs must be new.";
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    object: u32,
+    index: Option<usize>,
+    edits: Vec<Edit>,
+}
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("re-sound: {e}");
-        std::process::exit(1)
-    }
-}
-
-fn run() -> Result<()> {
-    let mut args: Vec<_> = std::env::args().skip(1).collect();
-    let json = args.first().is_some_and(|s| s == "--json");
-    if json {
-        args.remove(0);
-    }
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    let op = args[0].as_str();
-    if op == "events" && args.len() >= 2 {
-        return events(&args[1..], json);
-    }
-    if json && !matches!(op, "info" | "list" | "verify") {
-        return Err(HELP.into());
-    }
-    match (op, args.len()) {
-        ("info" | "list" | "verify", 2)
-        | ("export" | "index", 3)
-        | ("replace" | "add", 5)
-        | ("remove" | "pack", 4)
-        | ("prefetch", 6)
-        | ("edit", 6..=8) => {}
-        _ => return Err(HELP.into()),
-    }
-    let mut input = BufReader::new(File::open(&args[1])?);
-    let mut magic = [0; 4];
-    input.read_exact(&mut magic)?;
-    input.rewind()?;
-    match &magic {
-        b"BKHD" => bank(BnkRaw::read_from(&mut input)?, op, &args[2..], json),
-        b"AKPK" => package(Pck::from_reader(input)?, op, &args[2..], json),
-        _ => Err("expected BKHD or AKPK".into()),
-    }
-}
-
-fn output(path: &str, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
-    let mut w = BufWriter::new(File::create_new(path)?);
-    let result = write(&mut w).and_then(|_| Ok(w.flush()?));
-    drop(w);
-    if result.is_err() {
-        fs::remove_file(path)?
-    }
-    result
-}
-
-fn files(dir: &str) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for item in fs::read_dir(dir)? {
-        let p = item?.path();
-        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wem")) {
-            paths.push(p)
-        }
-    }
-    if paths.is_empty() {
-        return Err("no WEM files".into());
-    }
-    paths.sort();
-    Ok(paths)
-}
-fn stem(path: &Path) -> Result<&str> {
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "invalid filename".into())
-}
-
-fn bank(mut b: BnkRaw, op: &str, a: &[String], json: bool) -> Result<()> {
-    if json {
-        let h = b.parse_bkhd()?;
-        let mut value = json!({"format":"BNK","version":h.version,"id":h.id});
-        match op {
-            "verify" => {
-                b.validate()?;
-                value["valid"] = json!(true)
-            }
-            "list" => {
-                if b.sections.iter().any(|s| s.magic == *b"DIDX") {
-                    value["media"] = serde_json::to_value(b.parse_didx()?)?;
-                }
-                if b.sections.iter().any(|s| s.magic == *b"HIRC") {
-                    value["objects"] = serde_json::to_value(b.objects()?)?;
+    let json = std::env::args_os().any(|a| a == "--json");
+    let args = match Cli::try_parse() {
+        Ok(args) => args,
+        Err(e) if !json || !e.use_stderr() => e.exit(),
+        Err(e) => failure("arguments", e, true),
+    };
+    match run(args) {
+        Err(e) => failure("operation", e, json),
+        Ok(v) => {
+            if !v.is_null() {
+                if json {
+                    println!("{v}")
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap())
                 }
             }
-            _ => {
-                value["sections"] = b
-                    .sections
-                    .iter()
-                    .map(|s| json!({"tag":String::from_utf8_lossy(&s.magic),"size":s.data.len()}))
-                    .collect()
-            }
         }
-        println!("{value}");
-        return Ok(());
     }
-    match op {
-        "info" => {
-            let h = b.parse_bkhd()?;
-            println!("BNK v{} id {}", h.version, h.id);
-            for s in b.sections {
-                println!("{} {}", String::from_utf8_lossy(&s.magic), s.data.len())
-            }
-            return Ok(());
+}
+fn failure(code: &str, e: impl std::fmt::Display, machine: bool) -> ! {
+    if machine {
+        println!("{}", json!({"error":{"code":code,"message":e.to_string()}}))
+    } else {
+        eprintln!("re-sound: {e}")
+    }
+    std::process::exit(1)
+}
+fn open(path: &Path) -> io::Result<BufReader<File>> {
+    File::open(path)
+        .map(BufReader::new)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+fn select(bank: &mut Bank<BufReader<File>>, id: u32, index: Option<usize>) -> Result<usize> {
+    let mut found = bank
+        .objects()?
+        .iter()
+        .filter(|o| o.id == id && index.is_none_or(|i| o.index == i));
+    let i = found
+        .next()
+        .ok_or_else(|| format!("object {id} not found"))?
+        .index;
+    if found.next().is_some() {
+        return Err(format!("ambiguous object {id}, specify index").into());
+    }
+    Ok(i)
+}
+fn run(args: Cli) -> Result<Value> {
+    match args.command {
+        Command::Info { files } => info(&files),
+        Command::Media { files, id } => media(&files, id, None),
+        Command::Extract { files, id, out } => media(&files, id, Some(&out)),
+        Command::Events { files, id, media } => {
+            let mut ws = Workspace::open(&files)?;
+            let mut rows = ws.events()?;
+            rows.retain(|r| {
+                id.is_none_or(|i| i == r.event_id) && media.is_none_or(|i| i == r.source.id)
+            });
+            Ok(json!({"events":rows,"problems":ws.problems}))
         }
-        "verify" => {
-            b.validate()?;
-            println!("BNK structure OK");
-            return Ok(());
+        Command::Objects { bank, kind } => {
+            let mut b = Bank::open(open(&bank)?)?;
+            let objects = b
+                .objects()?
+                .iter()
+                .filter(|o| kind.is_none_or(|k| k == o.kind))
+                .collect::<Vec<_>>();
+            Ok(json!({"file":bank,"objects":objects}))
         }
-        "list" => {
-            if b.sections.iter().any(|s| s.magic == *b"DIDX") {
-                for e in b.parse_didx()? {
-                    println!("WEM {} {} {}", e.id, e.offset, e.length)
-                }
-            }
-            if b.sections.iter().any(|s| s.magic == *b"HIRC") {
-                for object in b.objects()? {
-                    println!("{object:?}")
-                }
-            }
-            return Ok(());
+        Command::Object {
+            bank,
+            id,
+            index,
+            trace,
+        } => object(&bank, id, index, trace, args.json),
+        Command::Index { pck, out } => {
+            let mut p = Package::open(open(&pck)?)?;
+            save_new(&out, |w| p.write_index(w))?;
+            Ok(json!({"file":out}))
         }
-        "export" => {
-            let data = b.extract_wem_data()?;
-            fs::create_dir(&a[0])?;
-            for w in data {
-                File::create_new(Path::new(&a[0]).join(format!("{}.wem", w.id)))?
-                    .write_all(&w.data)?
+        Command::Replace { files, media, out } => {
+            let mut ws = Workspace::open(&files)?;
+            let mut reports = vec![];
+            for arg in media {
+                let (key, path) = arg.split_once('=').ok_or("expected ID[:LANG]=WEM")?;
+                let (id, language) = key.split_once(':').unwrap_or((key, "0"));
+                reports.push(ws.replace_media(id.parse()?, language.parse()?, Path::new(path))?);
             }
-            return Ok(());
+            let written = ws.save(&out)?;
+            Ok(json!({"reports":reports,"written":written}))
         }
-        "prefetch" => b.replace_prefetch(a[1].parse()?, &fs::read(&a[2])?, a[3].parse()?)?,
-        "remove" => b.remove_wem(a[1].parse()?)?,
-        "replace" | "add" => {
-            let wem = WemData {
-                id: a[1].parse()?,
-                data: fs::read(&a[2])?,
-            };
-            if op == "add" {
-                b.add_wem(wem)?
+        Command::Edit { bank, edits, out } => {
+            let mut ws = Workspace::open(&[bank])?;
+            let requests: Vec<Request> = serde_json::from_reader(open(&edits)?)?;
+            for r in requests {
+                let index = select(ws.bank(0)?, r.object, r.index)?;
+                ws.edit(ObjectRef { file: 0, index }, &r.edits)?;
+            }
+            Ok(json!({"written":ws.save(&out)?}))
+        }
+        Command::Wem(Wem::Info { files }) => {
+            let mut rows = vec![];
+            for file in files {
+                rows.push(json!({"file":file,"info":wem::inspect(open(&file)?)?}))
+            }
+            Ok(json!({"files":rows}))
+        }
+        Command::Wem(Wem::Fix {
+            input,
+            output,
+            points,
+        }) => {
+            let lp = if let Some(p) = points {
+                let (a, b) = p.split_once(':').ok_or("expected START:END")?;
+                Some((a.parse()?, b.parse()?))
             } else {
-                b.replace_wem_data(&[wem])?
-            }
-        }
-        "pack" => {
-            let mut wems = vec![];
-            for p in files(&a[1])? {
-                wems.push(WemData {
-                    id: stem(&p)?.parse()?,
-                    data: fs::read(p)?,
-                })
-            }
-            wems.sort_by_key(|w| w.id);
-            b.set_wems(&wems)?
-        }
-        "edit" => {
-            let edit = match (a[2].as_str(), a.len()) {
-                ("volume", 4) => Edit::VolumeDb(a[3].parse()?),
-                ("loops", 4) => Edit::Loops(a[3].parse()?),
-                ("duration", 4) => Edit::DurationMs(a[3].parse()?),
-                ("cues", 5) => Edit::Cues {
-                    entry: a[3].parse()?,
-                    exit: a[4].parse()?,
-                },
-                ("source", 6) => Edit::Source {
-                    from: a[3].parse()?,
-                    to: a[4].parse()?,
-                    memory_size: a[5].parse()?,
-                },
-                _ => return Err(HELP.into()),
+                None
             };
-            b.edit_object(a[1].parse()?, edit)?
+            let fixed = wem::fix(&fs::read(input)?, lp)?;
+            save_new(&output, |w| w.write_all(&fixed))?;
+            Ok(json!({"file":output}))
         }
-        _ => return Err(HELP.into()),
     }
-    b.validate()?;
-    output(&a[0], |w| Ok(b.write_to(w)?))
 }
-
-fn key(s: &str) -> Result<(u32, u32)> {
-    let (id, lang) = s.split_once([':', '_']).unwrap_or((s, "0"));
-    Ok((id.parse()?, lang.parse()?))
-}
-fn package(mut p: Pck<BufReader<File>>, op: &str, a: &[String], json: bool) -> Result<()> {
-    if json {
-        let mut value =
-            json!({"format":"AKPK","state":p.validate()?,"count":p.header().wem_entries.len()});
-        if op == "list" {
-            value["media"] = serde_json::to_value(&p.header().wem_entries)?
-        }
-        if op == "verify" {
-            value["valid"] = json!(true)
-        }
-        println!("{value}");
-        return Ok(());
-    }
-    if op == "index" {
-        return output(&a[0], |w| Ok(p.write_index(w)?));
-    }
-    let entries = &p.header().wem_entries;
-    let mut edits = vec![];
-    let paths;
-    match op {
-        "info" => {
-            println!("AKPK {} WEMs {:?}", entries.len(), p.validate()?);
-            return Ok(());
-        }
-        "verify" => {
-            println!("AKPK index OK {:?}", p.validate()?);
-            return Ok(());
-        }
-        "list" => {
-            for e in entries {
+fn object(path: &Path, id: u32, index: Option<usize>, trace: bool, machine: bool) -> Result<Value> {
+    let mut bank = Bank::open(open(path)?)?;
+    let i = select(&mut bank, id, index)?;
+    let info = bank.objects()?[i];
+    let (ctx, obj, _) = decode(&mut bank, i)?;
+    if trace {
+        let rows = obj.root.trace(ctx.endian)?;
+        if !machine {
+            for t in rows {
                 println!(
-                    "WEM {}:{} {} {}",
-                    e.id,
-                    e.language_id,
-                    e.byte_offset(),
-                    e.length
+                    "{:#010x} +{:#06x} {} {:?} {:02x?} {}",
+                    info.offset + t.offset as u64,
+                    t.offset,
+                    t.path,
+                    t.ty,
+                    t.raw,
+                    t.display
                 )
             }
-            return Ok(());
-        }
-        "export" => {
-            if !p.has_data() {
-                return Err("no complete WEM data".into());
+            if let Some(g) = obj.gap {
+                println!("STOP {g}\nremaining {:02x?}", obj.rest)
             }
-            fs::create_dir(&a[0])?;
-            for i in 0..p.header().wem_entries.len() {
-                let e = &p.header().wem_entries[i];
-                let path = Path::new(&a[0]).join(format!("{}_{}.wem", e.id, e.language_id));
-                io::copy(&mut p.wem_reader(i).unwrap(), &mut File::create_new(path)?)?;
-            }
-            return Ok(());
+            return Ok(Value::Null);
         }
-        "pack" => {
-            paths = files(&a[1])?;
-            let mut old: std::collections::HashSet<_> =
-                entries.iter().map(|e| (e.id, e.language_id)).collect();
-            for path in &paths {
-                let (id, language) = key(stem(path)?)?;
-                let data = Media::File(path);
-                edits.push(if old.remove(&(id, language)) {
-                    PckEdit::Replace { id, language, data }
-                } else {
-                    PckEdit::Add { id, language, data }
-                });
-            }
-            edits.extend(
-                old.into_iter()
-                    .map(|(id, language)| PckEdit::Remove { id, language }),
-            );
-        }
-        "add" | "remove" | "replace" => {
-            let (id, language) = key(&a[1])?;
-            edits.push(match op {
-                "add" => PckEdit::Add {
-                    id,
-                    language,
-                    data: Media::File(Path::new(&a[2])),
-                },
-                "remove" => PckEdit::Remove { id, language },
-                _ => PckEdit::Replace {
-                    id,
-                    language,
-                    data: Media::File(Path::new(&a[2])),
-                },
-            });
-        }
-        _ => return Err(HELP.into()),
+        return Ok(
+            json!({"file":path,"object":info,"trace":rows,"gap":obj.gap,"remaining":obj.rest}),
+        );
     }
-    output(&a[0], |w| {
-        p.repack(w, &edits)?;
-        Ok(())
-    })
+    let mut v = json!({"file":path,"object":info,"fields":obj.root,"gap":obj.gap,"remaining":obj.rest,"child_ids":obj.child_ids(),"sources":obj.sources()});
+    if matches!(obj.kind, 12 | 15) {
+        match obj.analysis(&ctx) {
+            Ok(a) => v["analysis"] = json!(a),
+            Err(e) => v["analysis_error"] = json!(e.to_string()),
+        }
+    }
+    Ok(v)
 }
-
-fn events(paths: &[String], json: bool) -> Result<()> {
-    let mut catalog = Catalog::default();
-    for name in paths {
-        let path = Path::new(name);
-        let mut reader = BufReader::new(File::open(path)?);
-        let mut magic = [0; 4];
-        reader.read_exact(&mut magic)?;
-        reader.rewind()?;
-        match &magic {
-            b"BKHD" => catalog.add_bank(path, &BnkRaw::read_from(&mut reader)?)?,
-            b"AKPK" => catalog.add_package(path, &mut Pck::from_reader(reader)?)?,
-            _ => return Err(format!("unrecognized file {name}").into()),
+fn info(files: &[PathBuf]) -> Result<Value> {
+    let mut ws = Workspace::open(files)?;
+    let mut rows = vec![];
+    for input in &mut ws.inputs {
+        let path = &input.path;
+        let mut row = json!({"file":path});
+        let mut record = |e: io::Error| ws.problems.push(format!("{}: {e}", path.display()));
+        match &mut input.asset {
+            Asset::Bank(b) => {
+                row["format"] = json!("BKHD");
+                row["chunks"]=b.chunks().iter().map(|c|json!({"tag":String::from_utf8_lossy(&c.tag),"offset":c.offset,"length":c.len})).collect();
+                match b.header() {
+                    Ok(h) => row["header"] = json!(h),
+                    Err(e) => record(e),
+                }
+                match b.media() {
+                    Ok(m) => row["media"] = json!(m.len()),
+                    Err(e) => record(e),
+                }
+                match b.objects() {
+                    Ok(o) => row["objects"] = json!(o.len()),
+                    Err(e) => record(e),
+                }
+            }
+            Asset::Package(p) => {
+                row["format"] = json!("AKPK");
+                row["index"] = json!(p.header_only());
+                row["endian"] = json!(p.endian);
+                row["version"] = json!(p.version());
+                match p.languages() {
+                    Ok(l) => row["languages"] = json!(l),
+                    Err(e) => record(e),
+                }
+                for (t, key) in [
+                    (Table::Bank, "banks"),
+                    (Table::Media, "media"),
+                    (Table::External, "external"),
+                ] {
+                    match p.entries(t) {
+                        Ok(v) => row[key] = json!(v.len()),
+                        Err(e) => record(e),
+                    }
+                }
+            }
+        }
+        rows.push(row)
+    }
+    Ok(json!({"files":rows,"problems":ws.problems}))
+}
+fn media(files: &[PathBuf], id: Option<u32>, out: Option<&Path>) -> Result<Value> {
+    let mut ws = Workspace::open(files)?;
+    let mut rows = vec![];
+    let mut publication = Publication::default();
+    for (i, input) in ws.inputs.iter_mut().enumerate() {
+        let path = &input.path;
+        let dir = out.map(|d| {
+            if files.len() > 1 {
+                d.join(format!(
+                    "{i}-{}",
+                    path.file_name().unwrap().to_string_lossy()
+                ))
+            } else {
+                d.to_path_buf()
+            }
+        });
+        match &mut input.asset {
+            Asset::Bank(b) => {
+                let entries = match b.media() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        ws.problems.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
+                };
+                for m in entries.into_iter().filter(|m| id.is_none_or(|k| k == m.id)) {
+                    let prefix = b.is_prefetch(m.id)?;
+                    if let Some(d) = &dir {
+                        publication.write(&d.join(format!("{}.wem", m.id)), |w| {
+                            io::copy(&mut b.read_media(m.id)?, w).map(drop)
+                        })?
+                    }
+                    rows.push(json!({"file":path,"media":m,"prefetch":prefix}))
+                }
+            }
+            Asset::Package(p) => {
+                if out.is_some() && p.header_only() {
+                    ws.problems
+                        .push(format!("{} is index only", path.display()));
+                    continue;
+                }
+                let entries = match p.media() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        ws.problems.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
+                };
+                for m in entries
+                    .into_iter()
+                    .filter(|m| id.is_none_or(|k| k as u64 == m.key.id))
+                {
+                    if let Some(d) = &dir {
+                        publication.write(
+                            &d.join(format!("{}_{}.wem", m.key.id, m.key.language)),
+                            |w| io::copy(&mut p.read(m.key)?, w).map(drop),
+                        )?
+                    }
+                    rows.push(json!({"file":path,"media":m}))
+                }
+            }
         }
     }
-    let rows = catalog.event_media();
-    if json {
-        serde_json::to_writer(io::stdout().lock(), &rows)?;
-        println!()
-    } else {
-        for row in rows {
-            println!(
-                "{} ({}) -> {} ({}) -> {} {:?}",
-                row.event_id,
-                row.event_bank.display(),
-                row.sound_id,
-                row.sound_bank.display(),
-                row.source.id,
-                row.locations
-            )
-        }
+    if rows.is_empty() && out.is_some() {
+        return Err(format!("no matching payloads: {:?}", ws.problems).into());
     }
-    Ok(())
+    Ok(json!({"media":rows,"written":publication.finish(),"problems":ws.problems}))
 }

@@ -178,3 +178,46 @@ fn loop_end_is_exclusive_and_packet_bounds_are_checked() {
     data[94] = 255;
     assert!(wem::fix(&data, Some((100, 850))).is_err());
 }
+
+#[test]
+fn derived_counts_cannot_be_silently_overridden() {
+    let data = [1, 0, 0, 0, 1, 2, 0, 0, 0];
+    let mut event = Object::decode(&ctx(145), 4, &data);
+    assert!(
+        event
+            .apply(
+                &ctx(145),
+                data.len(),
+                &[Edit::SetField {
+                    path: "EventInitialValues/ulActionListSize".into(),
+                    value: Number::Integer(0)
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(event.encode(&ctx(145), data.len()).unwrap(), data);
+}
+
+#[test]
+fn mixed_track_preserves_other_storage_modes_for_the_same_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("track.bnk");
+    let mut track = vec![1, 0, 0, 0, 0, 3, 0, 0, 0];
+    for stream in 0..3 {
+        track.extend_from_slice(&sound(1, stream, 3)[4..18]);
+    }
+    fs::write(&file, bank(LE, 145, Some(b"abc"), &[(11, &track)])).unwrap();
+    let f = dir.path().join("new.wem");
+    fs::write(&f, [77; 30]).unwrap();
+    let mut ws = Workspace::open(&[file]).unwrap();
+    let r = ws.replace_media(7, 0, &f).unwrap();
+    assert_eq!(r.references.len(), 1);
+    let (_, obj, _) = decode(ws.bank(0).unwrap(), 0).unwrap();
+    assert_eq!(
+        obj.sources()
+            .iter()
+            .map(|s| s.memory_size)
+            .collect::<Vec<_>>(),
+        [30, 3, 3]
+    );
+}

@@ -1,126 +1,70 @@
 # re-sound
 
-Rust library and CLI for editing little-endian Wwise sound banks and AKPK packages.
-Supply encoded WEMs. The library does no encoding, decoding or game archive extraction.
+Rust 库和命令行工具，分块读写 Wwise SoundBank、File Package 和 WEM 文件头。bank 定义以 [wwiser](THIRD_PARTY.md) 为参照，覆盖 v112–176 的版本分支。支持大小端。真实游戏样本验证过 v140、v145，其他版本主要由合成数据对照。
 
-## Coverage
+## 选择接口
 
-| Input | Read and write | Editing |
-| --- | --- | --- |
-| Bank 140 and 145 | Raw sections, DIDX/DATA, bounded HIRC objects | Embedded and prefetch media, selected existing object fields |
-| Other bank versions | Raw sections and opaque object payloads when framing matches | No inferred HIRC layout or automatic alignment |
-| AKPK with 20-byte WEM records | Streamed files and standalone indexes | WEM tables keyed by ID and language, including block offsets |
+- 只需要媒体时用 `container::Bank` 或 `Package`。打开后按需读取索引、媒体、HIRC 对象或其他段。媒体支持替换、新增、删除。底层替换不会解析 HIRC，也不会更新引用。
+- 需要一起改多个文件时用 `workspace::Workspace`。显式传入媒体 bank、引用 bank、流式 pck 和配套索引。相同 ID 的 bank 媒体都会被替换，语言参数用于筛选 pck。请只传入属于同一组的文件。
+- 查看或编辑单个对象时用 `workspace::decode`、`Object::apply` 或 `Workspace::edit`。字段按文件顺序保留。解析中断时，`gap` 给出版本、类型、ID、层级、对象内和文件内偏移以及原因，`rest` 保留剩余字节。未完整读出的对象限制为可安全写回的等长编辑。
+- `wem` 读取音频信息和修正 Wwise Vorbis 头，不含编码器或解码器。
 
-No-edit round trips preserve unknown sections, object bytes, padding and entry order.
-Use `BnkRaw` and `Pck::write_to` for archival copies. Editing media rebuilds indexes and
-padding. A package with a nonempty bank or external table can be copied, but repacking it
-is rejected because those offsets cannot safely be relocated.
-
-## CLI
-
-Build with `cargo build --release`. File extensions are optional. Destinations must be new.
-Use `--json` before `info`, `list`, `events` or `verify` for machine-readable output.
-
-```sh
-re-sound info effects.bnk
-re-sound --json list music.bnk
-re-sound --json events events.bnk effects.bnk music.bnk streams.pck
-re-sound export effects.bnk media
-re-sound pack effects.bnk packed.bnk media
-re-sound replace effects.bnk edited.bnk 123 replacement.wem
-re-sound add effects.bnk larger.bnk 789 new.wem
-re-sound remove larger.bnk smaller.bnk 789
-re-sound verify edited.bnk
-```
-
-`pack` uses a template and replaces the entire index with files named `ID.wem` (bank)
-or `ID_LANG.wem` (package, default language 0). Use `replace` for a partial change.
-Adding or removing media does not create an event or remove references. Retarget those
-explicitly. Verification checks container structure and ranges, and does not establish
-codec compatibility, reference completeness, or playback.
-
-### Streamed music
-
-```sh
-re-sound replace streams.pck new.pck 123:0 replacement.wem
-re-sound index new.pck new-index.pck
-re-sound prefetch music.bnk new.bnk 123 replacement.wem 5200
-re-sound edit new.bnk retargeted.bnk 456 source 123 789 5400
-re-sound edit music.bnk longer.bnk 321 duration 41000
-re-sound edit longer.bnk points.bnk 321 cues 111 40000
-re-sound edit effects.bnk quieter.bnk 567 volume -6
-re-sound edit effects.bnk repeated.bnk 678 loops 3
-```
-
-Use the complete PCK for replacement, then regenerate any companion index. For a
-prefetched source, also refresh the matching bank with the same WEM and a valid
-prefix length in bytes. The example lengths are illustrative. Pure streaming needs
-no prefix. A standalone index requires supplying all retained payloads during packing.
-
-`source` takes the object ID, old and new media IDs and new in-memory byte count.
-It updates matching track clips as well. Duration and entry/exit cue positions are
-milliseconds. Cues identify segment boundaries. They do not set playlist repetitions,
-change clip trims or write loop metadata inside a WEM. Volume is in dB. Loop counts
-are available for supported random/sequence containers and existing sound loop
-properties. Unsupported layouts, missing fields and ambiguous object IDs return errors.
-
-`events` follows Play actions, node parents and music children across the supplied
-files. It lists candidate sound or track IDs, source IDs, storage modes and media
-locations. Supply one coherent set of banks and packages per invocation. Missing
-media yields an empty location list. Unrecognized nodes can leave gaps, duplicate IDs
-may yield multiple candidates and runtime switch conditions are not evaluated.
-
-## Rust API
+旧的 `bnk`、`pck`、`catalog` 接口已经移除。见[架构](docs/architecture.md)和[调用方迁移计划](docs/modder-migration.md)。仅使用库可关闭默认特性，按需启用 `serde`。默认特性 `cli` 启用命令行及 JSON。
 
 ```rust
-use re_sound::bnk::{BnkRaw, Edit, WemData};
-use std::{fs::File, io::BufReader};
+use re_sound::workspace::Workspace;
+use std::path::Path;
 
-let mut bank = BnkRaw::read_from(&mut BufReader::new(File::open("effects.bnk")?))?;
-bank.validate()?;
-bank.replace_wem_data(&[WemData { id: 123, data: std::fs::read("new.wem")? }])?;
-bank.edit_object(456, Edit::VolumeDb(-3.0))?;
-bank.write_to(&mut File::create_new("edited.bnk")?)?;
+fn replace() -> std::io::Result<()> {
+    let mut ws = Workspace::open(&["media.bnk", "events.bnk", "music.pck"])?;
+    let report = ws.replace_media(123, 0, Path::new("new.wem"))?;
+    eprintln!("{report:?}");
+    ws.save(Path::new("out"))?;
+    Ok(())
+}
 ```
 
-See also `objects`, `extract_wem_data`, `add_wem`, `remove_wem`, `set_wems`,
-`replace_prefetch` and `catalog::Catalog`. The raw bank is memory-resident.
-`BnkDeep::parse_from_raw` and the deprecated `Bnk` alias remain available.
-Objects which fail decoding or cannot re-encode exactly use `HircEntryPayload::Unknown`.
-Unrepresentable DATA gaps and malformed HIRC framing use `SectionPayload::Unk`.
-Use `objects()` for version-aware source IDs and sizes. Legacy sound field names
-are retained for serialized data compatibility.
+检查返回的 `problems`、`missing_stream` 和 `missing_references`。单个损坏对象不会阻止保存成功的媒体替换。预取数据保留原长度，必要时延长到包含首个音频包，最多取新文件长度。bank 媒体长度改变时同步 Sound 和 MusicTrack 的内存大小。等长替换跳过引用解析，此时仅按有无 HIRC 判断是否缺少引用文件。v173 起 DIDX 新字段语义未确认，拒绝修改该索引中的媒体。
 
-```rust
-use re_sound::pck::{Media, Pck, PckEdit};
-use std::{fs::File, path::Path};
+文件来源按需读取，请在保存结束前保留原文件及替换文件。未修改部分从输入流直接复制。写文件使用 `container::save_new` 或 `Workspace::save`，已有同名文件（包括输入本身）会报错。命令行同样使用临时文件完成写入后再发布。批量输出失败时尝试撤销本次已发布的文件。直接向 `Write` 保存时由调用方管理目标流。
 
-let mut p = Pck::from_file("streams.pck")?;
-let edit = PckEdit::Replace {
-    id: 123, language: 0, data: Media::File(Path::new("new.wem")),
-};
-p.repack(&mut File::create_new("new.pck")?, &[edit])?;
-Pck::from_file("new.pck")?.write_index(&mut File::create_new("new-index.pck")?)?;
+## 命令行
+
+用 Rust 2024 工具链在项目目录运行 `cargo build --release --locked`。可执行文件名为 `re-sound`。所有命令都支持 `--json`，失败返回非零状态和含 `error.code`、`error.message` 的 JSON 对象。
+
+```text
+re-sound info FILE...
+re-sound media FILE... [--id N]
+re-sound events FILE... [--id N] [--media N]
+re-sound objects BANK [--kind K]
+re-sound object BANK ID [--index N] [--trace]
+re-sound extract FILE... --out DIR [--id N]
+re-sound replace FILE... --media ID[:LANG]=NEW.wem [--media ...] --out DIR
+re-sound edit BANK --edits EDITS.json --out DIR
+re-sound index PCK --out FILE
+re-sound wem info FILE...
+re-sound wem fix IN OUT [--loop START:END]
 ```
 
-`Pck::repack` streams unchanged payloads and replacement files into a separate
-writer. It leaves the input header intact. `PckHeader::write_to` is the lower-level
-header serializer for manually constructed or modified headers. Use
-`PckWemEntry::byte_offset()` to convert block units to bytes.
+`events` 可按事件或媒体反查所在文件。`object --trace` 按文件顺序列出偏移、字段路径、类型、字节和值，最后显示中断原因与剩余字节。有重名对象时使用 `objects` 返回的索引消歧。`index` 从完整包生成仅含表的文件。`wem fix` 的循环范围以样本计，右端不包含在内。
 
-## Development
+例如，给 ID 为 3 的 Sound 设置循环和音量，将以下内容保存到 `edits.json` 并运行 `re-sound edit music.bnk --edits edits.json --out out`。
 
-Run `cargo test --locked` for synthetic tests. Set `RE_SOUND_SAMPLES` to a local
-file or a directory of extracted samples and run
-`cargo test --locked --test local -- --nocapture`. Missing paths print SKIP.
-The test compares original bytes, changes media sizes, reopens outputs and checks
-unmodified package entries. It needs temporary disk space for one repacked PCK.
-Keep game assets out of source control.
+```json
+[{"object":3,"edits":[{"op":"set_loop","count":2},{"op":"set_prop","prop":"Volume","value":-6}]}]
+```
 
-Version selection lives in `src/bnk/layout.rs`. Add a layout only after checking
-real samples and validating object offsets. The local verification set covered
-Dragon’s Dogma 2 (140), Monster Hunter Wilds beta and existing Wilds samples (145).
-Bank 154 was unavailable. No in-game playback was tested. The
-[wwiser](https://github.com/bnnm/wwiser) parser was consulted for format differences
-and used to cross-check output. Object definitions under `src/schema` are ported from it;
-see [THIRD_PARTY.md](THIRD_PARTY.md) and [docs/architecture.md](docs/architecture.md).
+其他操作见 [Edit](src/edit.rs)，包括音源、音乐分段时长、提示点和决策路径。重复 ID 可在 `object` 同级指定 `index`。
+
+## 验证
+
+`cargo test --locked` 使用自造样本。将环境变量 `RE_SOUND_SAMPLES` 设为本机文件或目录列表（按系统 PATH 分隔符连接），再运行 `cargo test --locked --test samples -- --nocapture` 检查真实文件的逐字节往返、属性增删和变长替换。缺少样本时明确跳过。请勿提交游戏文件。
+
+用 wwiser 提交 `bf30258` 做字段对照，第二个命令传入其仓库根目录。
+
+```sh
+cargo run --locked --example oracle_cases -- 40 > cases.txt
+python -B tools/oracle.py /path/to/wwiser cases.txt
+```
+
+对照覆盖 24 个版本、23 种对象、两种字节序。解析失败的随机输入仅比较可共同读取的前缀。文件可以重新解析不代表游戏内播放已验证。

@@ -1,7 +1,7 @@
 # re-sound 架构
 
 读写 Wwise 的 bnk 和 pck，覆盖 bank 版本 112（2014.1）到 176（2026.1）。读和写同等重要。
-本文是目标结构；`src/tree`、`src/schema` 已按它写好 Sound 作样板，其余照样板补齐，旧的 `src/bnk`、`src/pck*`、`src/catalog.rs` 随后删除，不留兼容层。
+实现入口见 [README](../README.md)。旧接口已删除，调用方迁移见[第 5 批计划](modder-migration.md)。
 
 ## 三条规则
 
@@ -28,7 +28,7 @@ wem          wem 文件头：声道、样本数、循环点、首个音频包
 ```rust
 let mut bank = Bank::open(reader)?;              // 只扫段的标签、长度、位置
 bank.header()?;                                  // 版本、ID、对齐
-bank.media()?;                                   // 只读 DIDX：ID、长度、是否只是开头一段
+bank.media()?;                                   // 只读 DIDX，是否预取另用 bank.is_prefetch(id)? 查询
 bank.read_media(id)?;                            // 只读这一条，返回 Read
 bank.replace_media(id, Media::File(path))?;      // 登记改动，返回 { id, old_len, new_len }
 bank.add_media(..)?;  bank.remove_media(id)?;
@@ -102,7 +102,8 @@ pub enum Edit {
     SetSource { from: u32, to: u32, memory_size: Option<u32> },
     SetDuration { ms: f64 },
     SetCues { entry: f64, exit: f64 },
-    SetField { path: String, value: Number },   // 兜底：改任意已有字段
+    SetField { path: String, value: Number },   // 已有数值字段，派生计数由列表维护
+    SetDecision { paths: Vec<DecisionPath> },
 }
 ```
 
@@ -140,7 +141,7 @@ re-sound info FILE...                          版本、各段、数量、读不
 re-sound media FILE... [--id N]                音频清单
 re-sound events FILE... [--id N] [--media N]   事件与音频的对应关系，两个方向都能查
 re-sound objects BANK [--kind K]               对象清单，不解析内容
-re-sound object BANK ID                        一个对象的全部字段
+re-sound object BANK ID [--index N] [--trace]  单个对象或按文件顺序显示字段和剩余字节
 re-sound extract FILE... --out DIR [--id N]
 re-sound replace FILE... --media ID[:LANG]=NEW.wem ... --out DIR
 re-sound edit BANK --edits EDITS.json --out DIR
@@ -166,6 +167,6 @@ re-sound wem fix IN OUT [--loop START:END]     END 不含
 | 真实样本 | 不改动时逐字节一致；每个对象都读完；插入再删除一个属性能还原 |
 | 坏数据 | HIRC 截断、内容随机时，音频仍能列出、替换、保存，HIRC 段字节不变 |
 
-样板的结果：Sound 在 24 个版本、9429 个用例上与 wwiser 没有差异；龙之信条 2 的 242 个 Sound 全部读完且逐字节一致，给其中没有循环的 238 个插入循环全部成功。故意改错一处版本分界，工具能报出来。
+对照覆盖 24 个版本、23 种对象及大小端，共 1104 种组合。真实样本覆盖 v140、v145。
 
 没有证明的：改动后的 bank 在游戏里能否正常播放，要进游戏试。

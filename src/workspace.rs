@@ -221,6 +221,14 @@ impl Workspace {
             report.changed.push(input.path.clone());
         }
         report.missing_stream = (prefix || has_package) && !stream;
+        // A same-size bank replacement cannot require a memory-size patch.
+        if !sizes.is_empty() && sizes.values().all(|&(_, changed)| !changed) {
+            report.missing_references = !self
+                .inputs
+                .iter()
+                .any(|input| matches!(&input.asset, Asset::Bank(b) if b.has(b"HIRC")));
+            return Ok(report);
+        }
         let mut found = false;
         for (i, input) in self.inputs.iter_mut().enumerate() {
             let Asset::Bank(b) = &mut input.asset else {
@@ -246,7 +254,7 @@ impl Workspace {
                             .problems
                             .push(format!("{}: {gap}", input.path.display()));
                     }
-                    let mut target = None;
+                    let mut targets = [None; 2];
                     for source in obj.sources().into_iter().filter(|s| s.id == id) {
                         found = true;
                         if source.stream == 2 {
@@ -265,11 +273,11 @@ impl Workspace {
                             continue;
                         };
                         if changed && source.memory_size != new_len {
-                            target = Some(new_len)
+                            targets[usize::from(prefetch)] = Some(new_len)
                         }
                     }
-                    if let Some(n) = target {
-                        let data = obj.sync_size(&ctx, len, id, n)?;
+                    if targets.iter().any(Option::is_some) {
+                        let data = obj.sync_sizes(&ctx, len, id, targets)?;
                         b.set_object_bytes(o.index, data)?;
                         report.references.push(ObjectRef {
                             file: i,

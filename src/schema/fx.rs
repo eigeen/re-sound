@@ -201,7 +201,7 @@ pub(super) fn attenuation(d: &mut Decoder) -> Result {
         }
         let count = match d.v() {
             ..=141 => 7,
-            ..=154 => 19,
+            142..=154 => 19,
             _ => 24,
         };
         for name in &CURVES[..count] {

@@ -189,9 +189,23 @@ impl Object {
         for edit in edits {
             next.change(ctx, edit)?;
         }
+        // Encoding derives lengths and counts. Never silently discard an explicit field edit.
+        let mut fields = vec![];
+        for edit in edits {
+            if let Edit::SetField { path, .. } = edit {
+                fields.push((path, next.root.at_path_mut(path).and_then(|n| n.bits())));
+            }
+        }
         let data = next
             .encode(ctx, original_len)
             .map_err(|e| invalid(e.to_string()))?;
+        for (path, requested) in fields {
+            if requested.is_none()
+                || next.root.at_path_mut(path).and_then(|n| n.bits()) != requested
+            {
+                return Err(invalid(format!("cannot override derived field {path}")));
+            }
+        }
         *self = next;
         Ok(data)
     }
@@ -234,7 +248,7 @@ impl Object {
                 to,
                 memory_size,
             } if matches!(self.kind, 2 | 11) => {
-                self.source(*from, *to, *memory_size, false).map(drop)
+                self.source(*from, *to, *memory_size, None).map(drop)
             }
             Edit::SetField { path, value } => {
                 let n = self
@@ -258,7 +272,13 @@ impl Object {
             _ => Err(invalid("invalid edit for object or value")),
         }
     }
-    fn source(&mut self, from: u32, to: u32, size: Option<u32>, sync: bool) -> Result<usize> {
+    fn source(
+        &mut self,
+        from: u32,
+        to: u32,
+        size: Option<u32>,
+        stream: Option<u8>,
+    ) -> Result<usize> {
         let sources = match self.kind {
             2 => self
                 .root
@@ -271,13 +291,10 @@ impl Object {
         let mut changed = 0;
         for node in sources {
             let Some(s) = source_data(node) else { continue };
-            if s.id != from {
+            if s.id != from || stream.is_some_and(|kind| s.stream != kind) {
                 continue;
             }
             if s.stream == 2 && size.is_some() {
-                if sync {
-                    continue;
-                }
                 return Err(invalid("cannot assign memory size to a streamed source"));
             }
             if let Some(n) = size {
@@ -308,9 +325,19 @@ impl Object {
         Ok(changed)
     }
     /// Update only embedded/prefetch references, including complete sources before a decode gap.
-    pub fn sync_size(&mut self, ctx: &Ctx, len: usize, id: u32, size: u32) -> Result<Vec<u8>> {
+    pub(crate) fn sync_sizes(
+        &mut self,
+        ctx: &Ctx,
+        len: usize,
+        id: u32,
+        sizes: [Option<u32>; 2],
+    ) -> Result<Vec<u8>> {
         let mut next = self.clone();
-        next.source(id, id, Some(size), true)?;
+        for (stream, size) in sizes.into_iter().enumerate() {
+            if let Some(n) = size {
+                next.source(id, id, Some(n), Some(stream as u8))?;
+            }
+        }
         let data = next.encode(ctx, len).map_err(|e| invalid(e.to_string()))?;
         *self = next;
         Ok(data)
