@@ -1,6 +1,8 @@
 [package]
 name = "re-sound"
 version = "0.4.0"
+description = "Read and edit Wwise SoundBanks, File Packages and WEM metadata"
+repository = "https://github.com/eigeen/re-sound"
 edition = "2024"
 license = "MIT"
 

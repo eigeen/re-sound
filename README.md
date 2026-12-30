@@ -2,6 +2,18 @@
 
 Rust 库和命令行工具，分块读写 Wwise SoundBank、File Package 和 WEM 文件头。bank 定义以 [wwiser](THIRD_PARTY.md) 为参照，覆盖 v112–176 的版本分支。支持大小端。真实游戏样本验证过 v140、v145，其他版本主要由合成数据对照。
 
+## 从 0.3.x 升级
+
+0.4.0 有破坏性变更。先在副本上验证读取、导出、替换和重新打开，再更新调用方。
+
+- **Rust**：将 `bnk::Bnk` 和 `pck::Pck` 改为 `container::Bank` 和 `container::Package`。用索引定位媒体和对象，按需调用 `workspace::decode`，跨文件修改用 `Workspace`。开发版的 `BnkRaw`、`BnkDeep` 和 `catalog` 也已移除。默认特性从 `serde` 改为 `cli`（包含 `serde`）。只需要带序列化的库时使用 `re-sound = { version = "0.4", default-features = false, features = ["serde"] }`。
+- **命令行**：v0.3.2 标签只提供库。用过开发版 CLI 的脚本需把 `list` 拆为 `media` 和 `objects`，将 `export INPUT DIR` 改为 `extract INPUT --out DIR`。替换使用 `replace INPUT --media 123=new.wem --out DIR`，编辑使用 `edit BANK --edits edits.json --out DIR`。旧的 `verify`、`pack`、`prefetch`、`add`、`remove` 没有同名子命令。写出到新位置，已有目标文件不会被覆盖。
+- **JSON**：旧结构体的序列化结果无法直接沿用。按命令解析 `--json` 输出，例如 `info` 读 `files`，`media` 读 `media`，`objects` 读 `objects`，`object` 查看 `fields`、`gap` 和 `remaining`。替换按 `reports` 核对每个 ID 和语言，按 `written` 获取实际输出。退出码非零时也要检查 `error.code`，`partial` 表示部分成功，不能直接重试整批。
+
+## 读写范围
+
+定义覆盖 v112 到 v176 的 24 个版本分支。**v173 起可以读取，但不支持替换 bank 音频**，因为 DIDX 新增字段的含义尚未确认。更早的版本可在支持的容器和对象上编辑、写回；字段对照不保证所有游戏变体均能修改。真实游戏样本仅验证了 v140、v145，未验证游戏内播放。
+
 ## 选择接口
 
 - 只需要媒体时用 `container::Bank` 或 `Package`。打开后按需读取索引、媒体、HIRC 对象或其他段。媒体支持替换、新增、删除。底层替换不会解析 HIRC，也不会更新引用。
