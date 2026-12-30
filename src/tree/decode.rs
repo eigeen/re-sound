@@ -1,10 +1,6 @@
 use super::{Body, List, Node, Ty, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Endian {
-    Little,
-    Big,
-}
+pub use crate::container::Endian;
 
 /// 决定对象布局的全部外部条件，取自文件头。
 #[derive(Debug, Clone, Copy)]
